@@ -286,7 +286,7 @@ class ZonesRRSetsController extends PublicApiController
             // A plain page keeps the repository order, so the repository can cut it
             // without loading the whole zone (#1814)
             [$page, $perPage] = $this->pagingParameters();
-            if ($perPage > 0 && $sort->fields() === [] && !$this->anyQueryParameter(array_keys($filters))) {
+            if (!$this->getApiKeyScope()->hasRecordRestriction() && $perPage > 0 && $sort->fields() === [] && !$this->anyQueryParameter(array_keys($filters))) {
                 $total = $this->recordRepository->countRRSetsByDomainId((int)$zoneId, $recordType);
                 $extra = ListPaging::extra($page, $perPage, $total);
                 $rrsets = ListPaging::isPastEnd($page, $perPage, $total)
@@ -301,6 +301,11 @@ class ZonesRRSetsController extends PublicApiController
             $rrsets = $this->groupIntoRRSets($needles === []
                 ? $this->recordRepository->getRecordsByDomainId($zoneId, $recordType)
                 : $this->recordRepository->getRRSetRecordsContaining((int)$zoneId, $recordType, $needles));
+
+            $scope = $this->getApiKeyScope();
+            if ($scope->hasRecordRestriction()) {
+                $rrsets = array_values(array_filter($rrsets, static fn(array $set): bool => $scope->isRecordAllowed($set['name'], $set['type'], $zone['name'])));
+            }
 
             // Records may come from the PowerDNS API, so filtering, sorting and
             // paging happen here and behave the same for every backend.
@@ -417,6 +422,9 @@ class ZonesRRSetsController extends PublicApiController
 
             // Convert name to FQDN
             $fqdn = $this->normalizeV2RecordName($name, $zoneName);
+            if (!$this->getApiKeyScope()->isRecordAllowed($fqdn, $type, $zoneName)) {
+                return $this->recordScopeDenied();
+            }
 
             // Get all records matching this name and type
             $records = $this->recordRepository->getRRSetRecords($zoneId, $fqdn, $type);
@@ -614,6 +622,9 @@ class ZonesRRSetsController extends PublicApiController
 
             // Convert name to FQDN
             $fqdn = $this->normalizeV2RecordName($name, $zoneName);
+            if (!$this->getApiKeyScope()->isRecordAllowed($fqdn, $type, $zoneName)) {
+                return $this->recordScopeDenied();
+            }
 
             // Block SOA/NS RRSet edits for users limited to zone_content_edit_own_as_client;
             // checked after FQDN conversion so the subzone NS exemption sees the full name
@@ -787,6 +798,9 @@ class ZonesRRSetsController extends PublicApiController
 
             // Convert name to FQDN
             $fqdn = $this->normalizeV2RecordName($name, $zoneName);
+            if (!$this->getApiKeyScope()->isRecordAllowed($fqdn, $type, $zoneName)) {
+                return $this->recordScopeDenied();
+            }
 
             // Block SOA/NS RRSet deletes for users limited to zone_content_edit_own_as_client;
             // checked after FQDN conversion so the subzone NS exemption sees the full name
@@ -933,5 +947,10 @@ class ZonesRRSetsController extends PublicApiController
             'ttl' => (int)$firstRecord['ttl'],
             'records' => array_map(RecordResource::rrsetMember(...), $validRecords)
         ];
+    }
+
+    protected function acceptsRecordRestrictedKey(): bool
+    {
+        return true;
     }
 }

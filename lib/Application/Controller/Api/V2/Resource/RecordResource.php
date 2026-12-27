@@ -31,6 +31,53 @@ use Poweradmin\Domain\Utility\DnsHelper;
  */
 final class RecordResource
 {
+    /** The tag covers DNS data, independent of row ids, storage order and driver scalar types. */
+    public static function rrsetEtag(int $zoneId, array $rows): ?string
+    {
+        $members = [];
+        foreach ($rows as $row) {
+            if (empty($row['type']) || !isset($row['name'])) {
+                continue;
+            }
+            $members[] = serialize([
+                strtolower(rtrim((string)$row['name'], '.')),
+                strtoupper((string)$row['type']),
+                (string)($row['content'] ?? ''),
+                (int)($row['ttl'] ?? 0),
+                (int)($row['prio'] ?? 0),
+                self::disabled($row),
+            ]);
+        }
+        if (!$members) {
+            return null;
+        }
+        sort($members, SORT_STRING);
+        return '"' . hash('sha256', serialize([$zoneId, $members])) . '"';
+    }
+
+    /** If-Match uses strong comparison. A comma in a quoted opaque tag is not a separator. */
+    public static function matchesIfMatch(string $header, ?string $etag): bool
+    {
+        if ($etag === null) {
+            return false;
+        }
+        $header = trim($header);
+        if ($header === '*') {
+            return true;
+        }
+
+        $offset = 0;
+        $matched = false;
+        do {
+            if (!preg_match('/\G[ \t]*((?:W\/)?"[\x21\x23-\x7e\x80-\xff]*")[ \t]*(,|$)/D', $header, $part, 0, $offset)) {
+                return false;
+            }
+            $matched = $matched || $part[1] === $etag;
+            $offset += strlen($part[0]);
+        } while ($part[2] === ',');
+        return $matched;
+    }
+
     /**
      * A single record as GET, POST and PUT /zones/{id}/records emit it: the name
      * relative to the zone, the zone id second. A row without an id (the readback

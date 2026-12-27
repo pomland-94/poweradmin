@@ -730,4 +730,31 @@ class ZonesRRSetsControllerReplaceTest extends V2ControllerTestCase
 
         return $this->callHandler($controller, 'replaceRRSet');
     }
+
+    public function testInvalidPreviewFlagDoesNotFallBackToWriting(): void
+    {
+        $this->replacer->expects($this->never())->method('replace');
+        $response = $this->replace(['dry_run' => 'typo', 'name' => 'www', 'type' => 'A', 'records' => [['content' => '192.0.2.1']]]);
+        $this->assertSame(400, $response->getStatusCode());
+    }
+
+    public function testPreviewRequiresViewScope(): void
+    {
+        $this->scope = new ApiKeyScope(null, [ApiKeyScope::OP_CREATE, ApiKeyScope::OP_UPDATE, ApiKeyScope::OP_DELETE], false);
+        $this->replacer->expects($this->never())->method('replace');
+        $response = $this->replace(['dry_run' => true, 'name' => 'www', 'type' => 'A', 'records' => [['content' => '192.0.2.1']]]);
+        $this->assertSame(403, $response->getStatusCode());
+    }
+
+    public function testPreviewReturnsOnlyTheDiffWithoutReadback(): void
+    {
+        $this->permissions->method('canViewZone')->willReturn(true);
+        $changes = ['added' => [], 'removed' => [], 'unchanged' => []];
+        $this->records->expects($this->never())->method('getRRSetRecords');
+        $this->replacer->expects($this->once())->method('replace')
+            ->with(self::ZONE_ID, self::ZONE_NAME, 'www.example.com', 'A', 60, $this->anything(), true)
+            ->willReturn(['success' => true, 'message' => 'RRSet preview', 'changes' => $changes]);
+        $response = $this->replace(['dry_run' => true, 'name' => 'www', 'ttl' => 60, 'type' => 'A', 'records' => [['content' => '192.0.2.1']]]);
+        $this->assertSame(['dry_run' => true, 'changes' => $changes], $this->decode($response)['data']);
+    }
 }

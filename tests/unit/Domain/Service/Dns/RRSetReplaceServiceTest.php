@@ -29,6 +29,7 @@ use Poweradmin\Domain\Config\ConfigurationInterface;
 use Poweradmin\Domain\Repository\RecordRepositoryInterface;
 use Poweradmin\Domain\Port\AuditLoggerInterface;
 use Poweradmin\Domain\Port\BackendCapabilitiesInterface;
+use Poweradmin\Domain\Port\RecordReadBackendInterface;
 use Poweradmin\Domain\Port\TransactionInterface;
 use Poweradmin\Domain\Service\Dns\RecordManagerInterface;
 use Poweradmin\Domain\Service\Dns\RecordWriteResult;
@@ -526,5 +527,40 @@ class RRSetReplaceServiceTest extends TestCase
 
         $this->assertSame(['www.example.com'], $names);
         $this->assertSame('www.example.com', $result['name']);
+    }
+
+    public function testPreviewDiffsTheValidatedSetWithoutCommittingOrLogging(): void
+    {
+        $this->existing = [
+            ['id' => 1, 'content' => '192.0.2.1', 'ttl' => 300],
+            ['id' => 2, 'content' => '192.0.2.2', 'ttl' => 60],
+            ['id' => 3, 'content' => '192.0.2.3', 'ttl' => 300, 'disabled' => 1],
+        ];
+        $this->audit->expects($this->never())->method('logApiRrsetReplace');
+        $this->manager->expects($this->once())->method('replaceRRSet')->with(self::ZONE_ID, 'www.example.com', 'A', 300, $this->existing, $this->anything(), true);
+        $input = self::input(['192.0.2.2', '192.0.2.1']);
+        $result = $this->service()->replace(self::ZONE_ID, self::ZONE_NAME, 'www.example.com', 'A', 300, $input, true);
+
+        $this->assertTrue($result['success']);
+        $this->assertSame(['192.0.2.1'], array_column($result['changes']['unchanged'], 'content'));
+        $this->assertSame([300], array_column($result['changes']['added'], 'ttl'));
+        $this->assertSame([60, 300], array_column($result['changes']['removed'], 'ttl'));
+        $this->assertTrue($result['changes']['removed'][1]['disabled']);
+        $this->assertSame(['validate:192.0.2.2', 'validate:192.0.2.1', 'replace:1,2,3>192.0.2.2,192.0.2.1'], $this->calls);
+    }
+
+    public function testPreviewDoesNotReportAFailedBackendReadAsAnEmptySet(): void
+    {
+        $backend = $this->createMockForIntersectionOfInterfaces([BackendCapabilitiesInterface::class, RecordReadBackendInterface::class]);
+        $this->assertInstanceOf(BackendCapabilitiesInterface::class, $backend);
+        $this->assertInstanceOf(RecordReadBackendInterface::class, $backend);
+        $this->backend = $backend;
+        $this->backend->method('isApiBackend')->willReturn(true);
+        $this->backend->method('readRecordsByName')->willReturn(null);
+        $this->manager->expects($this->never())->method('replaceRRSet');
+
+        $result = $this->service()->replace(self::ZONE_ID, self::ZONE_NAME, 'www.example.com', 'A', 300, self::input(['192.0.2.1']), true);
+        $this->assertFalse($result['success']);
+        $this->assertSame(Refusal::BACKEND_FAILURE, $result['refusal']);
     }
 }

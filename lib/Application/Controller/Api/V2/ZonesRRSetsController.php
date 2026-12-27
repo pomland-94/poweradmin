@@ -475,6 +475,7 @@ class ZonesRRSetsController extends PublicApiController
         required: true,
         content: new OA\JsonContent(
             properties: [
+                new OA\Property(property: 'dry_run', type: 'boolean', default: false, description: 'Validate and preview the changes without writing. Requires read and write access. PowerDNS write-time checks do not run.'),
                 new OA\Property(property: 'name', type: 'string', example: 'www', description: 'Record name (use @ for zone apex)'),
                 new OA\Property(property: 'type', type: 'string', example: 'A', description: 'Record type'),
                 new OA\Property(property: 'ttl', type: 'integer', example: 3600, description: 'Time to live in seconds'),
@@ -498,7 +499,7 @@ class ZonesRRSetsController extends PublicApiController
     #[OA\Response(response: 422, description: 'PowerDNS refused the write in API backend mode; the message carries its reason')]
     #[OA\Response(
         response: 200,
-        description: 'RRSet replaced successfully',
+        description: 'Replacement returns rrset. Preview returns dry_run and changes. Modified records appear as removed and added.',
         content: new OA\JsonContent(
             properties: [
                 new OA\Property(property: 'success', type: 'boolean', example: true),
@@ -507,6 +508,31 @@ class ZonesRRSetsController extends PublicApiController
                     property: 'data',
                     type: 'object',
                     properties: [
+                        new OA\Property(property: 'dry_run', type: 'boolean', description: 'Only present for previews'),
+                        new OA\Property(
+                            property: 'changes',
+                            type: 'object',
+                            properties: [
+                                new OA\Property(property: 'added', type: 'array', items: new OA\Items(type: 'object', properties: [
+                                    new OA\Property(property: 'content', type: 'string'),
+                                    new OA\Property(property: 'ttl', type: 'integer'),
+                                    new OA\Property(property: 'priority', type: 'integer'),
+                                    new OA\Property(property: 'disabled', type: 'boolean'),
+                                ])),
+                                new OA\Property(property: 'removed', type: 'array', items: new OA\Items(type: 'object', properties: [
+                                    new OA\Property(property: 'content', type: 'string'),
+                                    new OA\Property(property: 'ttl', type: 'integer'),
+                                    new OA\Property(property: 'priority', type: 'integer'),
+                                    new OA\Property(property: 'disabled', type: 'boolean'),
+                                ])),
+                                new OA\Property(property: 'unchanged', type: 'array', items: new OA\Items(type: 'object', properties: [
+                                    new OA\Property(property: 'content', type: 'string'),
+                                    new OA\Property(property: 'ttl', type: 'integer'),
+                                    new OA\Property(property: 'priority', type: 'integer'),
+                                    new OA\Property(property: 'disabled', type: 'boolean'),
+                                ])),
+                            ]
+                        ),
                         new OA\Property(
                             property: 'rrset',
                             properties: [
@@ -566,6 +592,14 @@ class ZonesRRSetsController extends PublicApiController
             $input = $this->getValidatedJsonBody();
             if ($input === null) {
                 return $this->returnApiError('Invalid JSON in request body', 400);
+            }
+
+            $dryRun = $this->inputBool($input, 'dry_run', false);
+            if ($dryRun === null) {
+                return $this->returnApiError("Field 'dry_run' must be a boolean", 400);
+            }
+            if ($dryRun && (!$this->getApiKeyScope()->isOperationTypeAllowed(ApiKeyScope::OP_VIEW) || !$this->apiPermissionService->canViewZone($userId, $zoneId))) {
+                return $this->returnApiError('Forbidden: preview requires read access to the zone', 403);
             }
 
             // Validate required fields
@@ -656,12 +690,15 @@ class ZonesRRSetsController extends PublicApiController
                 return $this->returnApiError('Forbidden: this API key is not permitted to perform the delete operation', 403);
             }
 
-            $result = $this->rrsetReplaceService->replace($zoneId, $zoneName, $fqdn, $type, $ttl, $records);
+            $result = $this->rrsetReplaceService->replace($zoneId, $zoneName, $fqdn, $type, $ttl, $records, $dryRun);
             if (!$result['success']) {
                 $message = isset($result['write'])
                     ? $this->recordWriteErrorMessage($result['write'], 'Failed to insert record: ' . $result['content'])
                     : $result['message'];
                 return $this->returnApiError($message, RefusalStatus::of($result['refusal']));
+            }
+            if ($dryRun) {
+                return $this->returnApiResponse(['dry_run' => true, 'changes' => $result['changes']], true, $result['message'], 200);
             }
             $normalizedName = $result['name'];
             $validatedRecords = $result['records'];

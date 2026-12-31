@@ -22,6 +22,7 @@
 
 namespace Poweradmin\Module\ZoneImportExport\Service;
 
+use LengthException;
 use Poweradmin\Domain\Service\Dns\BindZoneFileGenerator;
 use Poweradmin\Domain\Utility\DnsHelper;
 use Poweradmin\Domain\Utility\DnsIdnService;
@@ -34,20 +35,26 @@ use Poweradmin\Domain\Utility\DnsIdnService;
  */
 final class BindZoneFileParser
 {
+    /** ctype_space() and \s also match byte 0xA0 on macOS, which is part of letters such as "à" in UTF-8 */
+    private const WHITESPACE = " \t\n\r\v\f";
+
     /** Marks a relative name kept because the file had no $ORIGIN; resolveKeptName() qualifies it. */
     public const KEPT_RELATIVE = '.@';
 
     private const KNOWN_TYPES = [
-        'A', 'AAAA', 'AFSDB', 'ALIAS', 'APL', 'CAA', 'CDNSKEY', 'CDS', 'CERT',
-        'CNAME', 'CSYNC', 'DHCID', 'DLV', 'DNAME', 'DNSKEY', 'DS', 'EUI48',
-        'EUI64', 'HINFO', 'HTTPS', 'IPSECKEY', 'KEY', 'KX', 'LOC', 'MX',
-        'NAPTR', 'NID', 'NS', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'OPENPGPKEY',
-        'PTR', 'RP', 'RRSIG', 'SMIMEA', 'SOA', 'SPF', 'SRV', 'SSHFP',
-        'SVCB', 'TKEY', 'TLSA', 'TSIG', 'TXT', 'URI', 'ZONEMD',
+        'A', 'AAAA', 'AFSDB', 'ALIAS', 'APL', 'BRID', 'CAA', 'CDNSKEY', 'CDS',
+        'CERT', 'CNAME', 'CSYNC', 'DHCID', 'DLV', 'DNAME', 'DNSKEY', 'DS',
+        'EUI48', 'EUI64', 'HHIT', 'HINFO', 'HTTPS', 'IPSECKEY', 'KEY', 'KX',
+        'L32', 'L64', 'LOC', 'LP', 'LUA', 'MINFO', 'MR', 'MX', 'NAPTR', 'NID',
+        'NS', 'NSEC', 'NSEC3', 'NSEC3PARAM', 'OPENPGPKEY', 'PTR', 'RESINFO',
+        'RKEY', 'RP', 'RRSIG', 'SMIMEA', 'SOA', 'SPF', 'SRV', 'SSHFP', 'SVCB',
+        'TKEY', 'TLSA', 'TSIG', 'TXT', 'URI', 'WALLET', 'ZONEMD',
     ];
 
     // Fits the comments.comment column on every supported database
     private const MAX_COMMENT_BYTES = 65535;
+
+    private const MAX_NAME_LENGTH = 253;
 
     // Largest TTL PowerDNS accepts (signed 32-bit)
     private const MAX_TTL = 2147483647;
@@ -61,22 +68,32 @@ final class BindZoneFileParser
         $this->autoTtlValue = $autoTtlValue;
     }
 
+    /** The origin is appended to every relative name, so an overlong one multiplies across the file. */
+    private static function assertOriginLength(string $origin, int $lineNum): void
+    {
+        if (strlen($origin) > self::MAX_NAME_LENGTH) {
+            throw new LengthException(sprintf('Line %d: $ORIGIN is longer than %d characters', $lineNum + 1, self::MAX_NAME_LENGTH));
+        }
+    }
+
+    /** @throws LengthException when an $ORIGIN is too long to be a DNS name */
     public function parse(string $content): ParsedZoneFile
     {
         if (str_starts_with($content, "\xEF\xBB\xBF")) {
             $content = substr($content, 3);
         }
-        $lines = explode("\n", str_replace("\r\n", "\n", $content));
+        // A lone CR ends a line only in a file without any LF; elsewhere it is a stray character
+        $lines = explode(str_contains($content, "\n") ? "\n" : "\r", str_replace("\r\n", "\n", $content));
         $this->legacyExport = $this->isLegacyExport($lines);
         $lines = $this->joinMultilineRecords($lines);
 
         $origin = null;
-        $zoneOrigin = null;
         $fullOrigins = [];
         $defaultTtl = 86400;
         $records = [];
         $warnings = [];
         $previousName = null;
+        $isRootZone = false;
         $pendingComment = null;
 
         foreach ($lines as $lineNum => $line) {
@@ -106,7 +123,7 @@ final class BindZoneFileParser
 
             // Handle directives
             if ($disabledLine === null && $trimmed[0] === '$') {
-                $parts = preg_split('/\s+/', $trimmed);
+                $parts = preg_split('/[' . self::WHITESPACE . ']+/', $trimmed);
                 $directive = strtoupper($parts[0]);
 
                 if ($pendingComment !== null) {
@@ -119,10 +136,11 @@ final class BindZoneFileParser
                     if ($stated !== null && $origin !== null && self::isRelativeOrigin($stated, $origin, $fullOrigins)) {
                         // A branch of the zone, so the zone keeps its name
                         $origin = $stated . '.' . $origin;
+                        self::assertOriginLength($origin, $lineNum);
                         continue;
                     }
                     $origin = $stated === null ? null : rtrim($stated, '.');
-                    $zoneOrigin = $origin;
+                    self::assertOriginLength((string)$origin, $lineNum);
                     if ($origin !== null && $origin !== '') {
                         $fullOrigins[] = $origin;
                     }
@@ -175,6 +193,7 @@ final class BindZoneFileParser
             }
 
             $previousName = $parsed->name;
+            $isRootZone = $isRootZone || ($parsed->type === 'SOA' && $parsed->name === '' && $origin === '');
             $records[] = $parsed;
         }
 
@@ -182,12 +201,67 @@ final class BindZoneFileParser
             $warnings[] = 'Poweradmin comment at the end of the file is not followed by a record, skipped';
         }
 
-        // If no $ORIGIN directive was found, try to infer it from record names
-        if ($zoneOrigin === null && !empty($records)) {
-            $zoneOrigin = $this->inferOrigin($records);
+        $zoneOrigin = self::viewVariantOrigin($fullOrigins) ?? self::soaOwner($records, $fullOrigins);
+        // The root zone has no name to suggest, and its records would give a wrong guess
+        if ($zoneOrigin === null && !$isRootZone) {
+            $zoneOrigin = self::topOrigin($fullOrigins) ?? $this->inferOrigin($records);
         }
 
         return new ParsedZoneFile($zoneOrigin, $defaultTtl, $records, $warnings);
+    }
+
+    /**
+     * An export of a view variant (example.com..internal) names it only in $ORIGIN; its SOA owner is example.com.
+     *
+     * @param list<string> $fullOrigins
+     */
+    private static function viewVariantOrigin(array $fullOrigins): ?string
+    {
+        foreach ($fullOrigins as $origin) {
+            if (DnsHelper::isViewVariant($origin)) {
+                return $origin;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The SOA sits at the zone apex, so its owner names the zone whatever $ORIGIN lines the file has.
+     *
+     * @param ParsedRecord[] $records
+     * @param list<string> $fullOrigins
+     */
+    private static function soaOwner(array $records, array $fullOrigins): ?string
+    {
+        // An owner that lost its trailing dot repeats the origin (example.com.example.com)
+        $doubled = array_map(static fn(string $origin): string => strtolower($origin . '.' . $origin), $fullOrigins);
+
+        foreach ($records as $record) {
+            $name = rtrim($record->name, '.');
+            if ($record->type === 'SOA' && $name !== '' && $name !== '@' && !str_ends_with($name, self::KEPT_RELATIVE) && !in_array(strtolower($name), $doubled, true)) {
+                return $name;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * The first full $ORIGIN, or a parent of it stated later. A bare TLD is no parent zone.
+     *
+     * @param list<string> $fullOrigins
+     */
+    private static function topOrigin(array $fullOrigins): ?string
+    {
+        $top = $fullOrigins[0] ?? null;
+        foreach ($fullOrigins as $origin) {
+            if (str_contains($origin, '.') && str_ends_with(strtolower((string)$top), '.' . strtolower($origin))) {
+                $top = $origin;
+            }
+        }
+
+        return $top;
     }
 
     /**
@@ -200,7 +274,7 @@ final class BindZoneFileParser
      */
     public function inferOrigin(array $records): ?string
     {
-        $names = array_unique(array_map(fn($r) => $r->name, $records));
+        $names = array_unique(array_map(fn($r) => rtrim($r->name, '.'), $records));
         // Only consider names with at least 2 labels (contain a dot) that the file qualified
         $names = array_values(array_filter($names, fn($n) => $n !== '' && str_contains($n, '.') && !str_ends_with($n, self::KEPT_RELATIVE)));
 
@@ -291,7 +365,9 @@ final class BindZoneFileParser
 
         // Handle unclosed parens
         if ($buffer !== '') {
-            $result[] = str_replace(['(', ')'], '', $buffer);
+            $result[] = self::luaScriptOffset($buffer) !== null
+                ? $this->stripParensOutsideQuotes($buffer)
+                : str_replace(['(', ')'], '', $buffer);
         }
 
         return $result;
@@ -386,7 +462,7 @@ final class BindZoneFileParser
         $len = strlen($line);
         for ($i = 0; $i < $len; $i++) {
             $char = $line[$i];
-            if (!$inQuote && ctype_space($char)) {
+            if (!$inQuote && strspn($char, self::WHITESPACE) > 0) {
                 if ($token !== '') {
                     $tokens[] = $token;
                     $token = '';
@@ -399,7 +475,7 @@ final class BindZoneFileParser
                 $i += strlen($match[0]) - 1;
                 continue;
             }
-            if ($char === '\\' && $i + 1 < $len && ($inQuote || !ctype_space($line[$i + 1]))) {
+            if ($char === '\\' && $i + 1 < $len && ($inQuote || strspn($line[$i + 1], self::WHITESPACE) === 0)) {
                 $token .= $char . $line[++$i];
                 continue;
             }
@@ -561,6 +637,12 @@ final class BindZoneFileParser
                 $content = $this->parseTxtRdata($rdataTokens);
                 break;
 
+            case 'RESINFO':
+            case 'WALLET':
+                // Generic RFC 3597 content is not a list of strings
+                $content = ($rdataTokens[0] ?? '') === '\\#' ? implode(' ', $rdataTokens) : $this->parseTxtRdata($rdataTokens);
+                break;
+
             case 'CAA':
                 if (count($rdataTokens) < 3) {
                     return null;
@@ -605,6 +687,30 @@ final class BindZoneFileParser
                 if (!$this->legacyExport && count($rdataTokens) >= 2) {
                     $rdataTokens[0] = $this->makeAbsoluteTarget($rdataTokens[0], $origin, true);
                     $rdataTokens[1] = $this->makeAbsoluteTarget($rdataTokens[1], $origin, true);
+                }
+                $content = implode(' ', $rdataTokens);
+                break;
+
+            // The count checks leave generic RFC 3597 content (\# <length> <hex>) as written
+            case 'LP':
+                if (!$this->legacyExport && count($rdataTokens) === 2) {
+                    $rdataTokens[1] = $this->makeAbsoluteTarget($rdataTokens[1], $origin, true);
+                }
+                $content = implode(' ', $rdataTokens);
+                break;
+
+            case 'MR':
+                if (!$this->legacyExport && count($rdataTokens) === 1) {
+                    $rdataTokens[0] = $this->makeAbsoluteTarget($rdataTokens[0], $origin, true);
+                }
+                $content = implode(' ', $rdataTokens);
+                break;
+
+            case 'MINFO':
+                // Without the dots, unlike RP; the API backend adds them back when it writes
+                if (!$this->legacyExport && count($rdataTokens) === 2) {
+                    $rdataTokens[0] = $this->makeAbsolute($rdataTokens[0], $origin);
+                    $rdataTokens[1] = $this->makeAbsolute($rdataTokens[1], $origin);
                 }
                 $content = implode(' ', $rdataTokens);
                 break;
@@ -681,15 +787,16 @@ final class BindZoneFileParser
             'SOA' => [0, 1],
             'NAPTR' => [5],
             'ALIAS' => [0],
-            'SVCB', 'HTTPS' => [1],
-            'RP' => [0, 1],
+            'SVCB', 'HTTPS', 'LP' => [1],
+            'RP', 'MINFO' => [0, 1],
+            'MR' => [0],
             default => [],
         };
         if ($positions === [] || !str_contains($content, '@')) {
             return $content;
         }
 
-        $dotted = in_array(strtoupper($type), ['SVCB', 'HTTPS', 'RP'], true);
+        $dotted = in_array(strtoupper($type), ['SVCB', 'HTTPS', 'RP', 'LP', 'MR'], true);
         $tokens = self::splitTokens($content);
         foreach ($positions as $i) {
             if (isset($tokens[$i])) {
@@ -706,14 +813,15 @@ final class BindZoneFileParser
     }
 
     /**
-     * Whether two contents of an SVCB, HTTPS or RP record differ at most in the trailing dots of
-     * their names: the SQL backends keep those as typed, while the import writes them dotted.
+     * Whether two contents of an SVCB, HTTPS, RP, LP, MINFO or MR record differ at most in the trailing dots of
+     * their names: a stored row may hold them in either form, while the import writes one.
      */
     public static function sameButNameDots(string $type, string $content, string $stored): bool
     {
         $positions = match (strtoupper($type)) {
-            'SVCB', 'HTTPS' => [1],
-            'RP' => [0, 1],
+            'SVCB', 'HTTPS', 'LP' => [1],
+            'RP', 'MINFO' => [0, 1],
+            'MR' => [0],
             default => null,
         };
         if ($positions === null) {
@@ -832,7 +940,7 @@ final class BindZoneFileParser
 
     /**
      * Like makeAbsolute(), but the root name "." stays "." (SVCB service mode, RP with no TXT name).
-     * With $keepDot a qualified name ends in a dot: the stored form of RP, and of SVCB/HTTPS in API mode.
+     * With $keepDot a qualified name ends in a dot: the stored form of RP and MR, and of SVCB, HTTPS and LP in API mode.
      */
     private function makeAbsoluteTarget(string $name, ?string $origin, bool $keepDot = false): string
     {
@@ -847,12 +955,15 @@ final class BindZoneFileParser
     }
 
     /**
-     * Strip parentheses that are outside quoted strings (multiline syntax markers).
+     * Strip grouping parentheses outside quoted strings (multiline syntax markers); those of an unquoted LUA script stay.
      */
     private function stripParensOutsideQuotes(string $line): string
     {
+        $scriptOffset = self::luaScriptOffset($line);
         $result = '';
         $inQuote = false;
+        $grouping = 0;
+        $script = 0;
         $len = strlen($line);
         for ($i = 0; $i < $len; $i++) {
             $char = $line[$i];
@@ -861,14 +972,44 @@ final class BindZoneFileParser
             } elseif ($char === '"') {
                 $inQuote = !$inQuote;
                 $result .= $char;
+            } elseif ($char === '(' && !$inQuote && $scriptOffset !== null && $i >= $scriptOffset) {
+                $script++;
+                $result .= $char;
+            } elseif ($char === ')' && !$inQuote && $scriptOffset !== null && $i >= $scriptOffset && ($script > 0 || $grouping === 0)) {
+                $script = max(0, $script - 1);
+                $result .= $char;
             } elseif (($char === '(' || $char === ')') && !$inQuote) {
+                $grouping = $char === '(' ? $grouping + 1 : max(0, $grouping - 1);
                 // A grouping paren separates tokens, so foo(bar) does not fuse into foobar
                 $result .= ' ';
             } else {
                 $result .= $char;
             }
         }
+
         return $result;
+    }
+
+    /**
+     * Where the unquoted script of a LUA record line starts, or null when the line has none.
+     */
+    private static function luaScriptOffset(string $line): ?int
+    {
+        if (stripos($line, 'LUA') === false) {
+            return null;
+        }
+
+        $gap = '[()' . self::WHITESPACE . ']';
+        // Only a space or tab leaves the owner out, and a backslash does not escape whitespace, as in parseRecordLine()
+        $owner = '(?:(?=[ \t])|(?:[^()"\\\\' . self::WHITESPACE . ']|\\\\[^' . self::WHITESPACE . '])++)';
+        $ttlOrClass = '(?:' . $gap . '++(?:IN|\d+(?:[smhdwy]\d*)*)(?=' . $gap . ')){0,2}+';
+        $recordType = '(?:(?:' . implode('|', self::KNOWN_TYPES) . ')(?=[()"' . self::WHITESPACE . ']|$)' . $gap . '*+)?+';
+        $quoted = '(?:"[^"\\\\]*+(?:\\\\.[^"\\\\]*+)*+"' . $gap . '*+)*+';
+        // Generic RFC 3597 content (\# <length> <hex>) is not a script
+        $script = '(?!\\\\#)([^()"' . self::WHITESPACE . '])';
+        $pattern = '/^' . $owner . $ttlOrClass . $gap . '++LUA' . $gap . '++' . $recordType . $quoted . $script . '/is';
+
+        return preg_match($pattern, $line, $match, PREG_OFFSET_CAPTURE) === 1 ? $match[1][1] : null;
     }
 
     private function isTtlValue(string $token): bool

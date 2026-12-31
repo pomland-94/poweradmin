@@ -47,7 +47,7 @@ class RRSetReplaceService
     public function __construct(
         private readonly TransactionInterface $transaction,
         private readonly ConfigurationInterface $config,
-        private readonly BackendCapabilitiesInterface $backend,
+        private readonly BackendCapabilitiesInterface&RecordReadBackendInterface $backend,
         private readonly DnsRecordValidationServiceInterface $validationService,
         private readonly RecordListingInterface $recordRepository,
         private readonly RecordManagerInterface $recordManager,
@@ -75,7 +75,7 @@ class RRSetReplaceService
         try {
             $normalizedName = $this->hostnameValidator->normalizeRecordName($fqdn, $zoneName);
 
-            if ($dryRun && $this->backend->isApiBackend() && $this->backend instanceof RecordReadBackendInterface) {
+            if ($dryRun && $this->backend->isApiBackend()) {
                 $existing = $this->backend->readRecordsByName($zoneId, $fqdn, $type);
                 if ($existing === null) {
                     return self::failure('Failed to read the stored RRSet from the DNS backend', Refusal::BACKEND_FAILURE);
@@ -111,7 +111,7 @@ class RRSetReplaceService
 
             // A replace with the stored set would still make PowerDNS bump the serial on
             // the API backend, so an install that opted out of bumping skips the writes
-            if (!$dryRun && !$this->config->get('dns', 'bump_serial_on_unchanged_save', true) && self::sameRecordSet($existing, $validated)) {
+            if (!$dryRun && !$this->config->get('dns', 'bump_serial_on_unchanged_save', true) && self::sameRecordSet($type, $existing, $validated, $this->backend->isApiBackend())) {
                 if ($useTransaction) {
                     $this->transaction->commit();
                 }
@@ -129,7 +129,7 @@ class RRSetReplaceService
                     return self::failure((string)$write->message, $write->refusal ?? Refusal::BACKEND_FAILURE) + ['write' => $write, 'content' => $replaced['content'] ?? ''];
                 }
                 if ($dryRun) {
-                    return ['success' => true, 'message' => 'RRSet preview', 'name' => $normalizedName, 'records' => $validated, 'changes' => self::diff($existing, $validated)];
+                    return ['success' => true, 'message' => 'RRSet preview', 'name' => $normalizedName, 'records' => $validated, 'changes' => self::diff($type, $existing, $validated, $this->backend->isApiBackend())];
                 }
                 if ($type !== 'SOA') {
                     $this->soaRecordManager->updateSOASerial($zoneId);
@@ -186,7 +186,7 @@ class RRSetReplaceService
 
     /**
      * Whether two records are one as the insert's duplicate check sees them. On the API
-     * backend the form it writes and reads back is compared: SVCB/HTTPS target dotted, hostname dots off.
+     * backend the form it writes and reads back is compared.
      *
      * @param list<array{content: string, priority: int}> $records
      */
@@ -195,10 +195,7 @@ class RRSetReplaceService
         $records = array_values($records);
         $contents = array_map(static fn(array $record): string => (string)$record['content'], $records);
         if ($apiBackend) {
-            $contents = array_map(
-                static fn(string $content): string => DnsFormatter::stripTrailingDotFromContent($type, DnsFormatter::withServiceTargetDot($type, $content)),
-                $contents
-            );
+            $contents = array_map(static fn(string $content): string => DnsFormatter::apiStoredForm($type, $content), $contents);
         }
         foreach ($contents as $i => $content) {
             for ($j = $i + 1; $j < count($contents); $j++) {
@@ -254,21 +251,22 @@ class RRSetReplaceService
     }
 
     /**
-     * Whether the validated set equals the stored one in every field PowerDNS serves.
+     * Whether the validated set equals the stored one in every field PowerDNS serves. On the
+     * API backend content is compared in the form it writes and reads back.
      *
      * @param array<int, array<string, mixed>> $existing Stored rows of the RRSet
      * @param list<array{content: string, ttl: int, priority: int, disabled: int}> $validated
      */
-    private static function sameRecordSet(array $existing, array $validated): bool
+    private static function sameRecordSet(string $type, array $existing, array $validated, bool $apiBackend): bool
     {
-        $changes = self::diff($existing, $validated);
+        $changes = self::diff($type, $existing, $validated, $apiBackend);
         return !$changes['added'] && !$changes['removed'];
     }
 
     /** Compare as a multiset so duplicate stored rows are accounted for individually. */
-    private static function diff(array $existing, array $validated): array
+    private static function diff(string $type, array $existing, array $validated, bool $apiBackend): array
     {
-        $key = static fn(array $r): string => implode("\0", [$r['content'], $r['ttl'], $r['priority'], (int)$r['disabled']]);
+        $key = static fn(array $r): string => implode("\0", [$apiBackend ? DnsFormatter::apiStoredForm($type, $r['content']) : $r['content'], $r['ttl'], $r['priority'], (int)$r['disabled']]);
         $stored = [];
         foreach ($existing as $record) {
             $row = [

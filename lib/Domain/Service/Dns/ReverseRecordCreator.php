@@ -93,11 +93,11 @@ class ReverseRecordCreator
         $fqdn_name = DnsHelper::restoreZoneSuffix($name, $zone_name);
 
         // Check for duplicate PTR record before attempting to add
-        if ($this->ptrRecordExists($zoneRevId, $contentRev, $fqdn_name)) {
+        $existingPtrRecords = $this->getExistingPtrRecords($zoneRevId, $contentRev);
+        if ($this->ptrRecordExists($zoneRevId, $contentRev, $fqdn_name, $existingPtrRecords)) {
             return $this->createErrorResponse(sprintf(_('A PTR record for %s pointing to %s already exists.'), $contentRev, $fqdn_name));
         }
 
-        $existingPtrRecords = $this->getExistingPtrRecords($zoneRevId, $contentRev);
         $hasExistingRecords = !empty($existingPtrRecords);
 
         $written = $this->addReverseRecord($zone_id, $zoneRevId, $name, $contentRev, $ttl, $prio, $comment, $account, $finalizeZone, $audit, $validateOnly);
@@ -292,6 +292,8 @@ class ReverseRecordCreator
      */
     private function extractIpFromPtrName(string $ptrName): ?string
     {
+        $ptrName = strtolower($ptrName);
+
         // Handle IPv4 PTR records (e.g., 1.0.168.192.in-addr.arpa)
         if (str_ends_with($ptrName, '.in-addr.arpa')) {
             $octets = explode('.', str_replace('.in-addr.arpa', '', $ptrName));
@@ -367,10 +369,18 @@ class ReverseRecordCreator
      * @param int $zone_id Domain ID
      * @param string $name Record name
      * @param string $content Record content
+     * @param string[] $existingContents Hostnames the name already points to
      * @return bool True if identical record exists
      */
-    private function ptrRecordExists(int $zone_id, string $name, string $content): bool
+    private function ptrRecordExists(int $zone_id, string $name, string $content, array $existingContents): bool
     {
+        // Hostnames ignore letter case and may be stored with a trailing dot; a plain SQL match misses both
+        foreach ($existingContents as $existing) {
+            if (strcasecmp(rtrim((string)$existing, '.'), rtrim($content, '.')) === 0) {
+                return true;
+            }
+        }
+
         return $this->recordBackend->recordExists($zone_id, $name, 'PTR', $content);
     }
 

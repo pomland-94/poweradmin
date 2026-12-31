@@ -202,6 +202,8 @@
 
         // Close sidebar when clicking outside on mobile
         document.addEventListener('click', function(event) {
+            // Pages without a sidebar (login, logout) still load this footer
+            if (!sidebar) { return; }
             const isClickInsideSidebar = sidebar.contains(event.target);
             const isToggleButton = event.target.closest('.sidebar-toggle');
             
@@ -216,6 +218,7 @@
 
         // Handle window resize
         window.addEventListener('resize', function() {
+            if (!sidebar) { return; }
             if (window.innerWidth >= 992) {
                 sidebar.classList.remove('show');
                 // Ensure sidebar content is visible on desktop

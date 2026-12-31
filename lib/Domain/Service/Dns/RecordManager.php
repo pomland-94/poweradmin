@@ -195,8 +195,8 @@ class RecordManager implements RecordManagerInterface
             if (self::sameContent($type, $content, $stored)) {
                 return true;
             }
-            // The API backend writes an SVCB or HTTPS target dotted, so both spellings are one record there
-            if ($this->backendProvider->isApiBackend() && self::sameContent($type, self::apiStoredForm($type, $content), self::apiStoredForm($type, $stored))) {
+            // The API backend stores one form of a name, so both spellings are one record there
+            if ($this->backendProvider->isApiBackend() && self::sameContent($type, DnsFormatter::apiStoredForm($type, $content), DnsFormatter::apiStoredForm($type, $stored))) {
                 return true;
             }
             // An older NID, AFSDB or KX row kept its number only in prio
@@ -227,7 +227,7 @@ class RecordManager implements RecordManagerInterface
             && strcasecmp((string)$x['type'], (string)$y['type']) === 0
             && (int)$x['prio'] === (int)$y['prio']
             // The resolver ignores the last dot too, so an id that lost the dot of a root target still matches
-            && self::sameContent($type, rtrim(self::apiStoredForm($type, (string)$x['content']), '.'), rtrim(self::apiStoredForm($type, (string)$y['content']), '.'));
+            && self::sameContent($type, rtrim(DnsFormatter::apiStoredForm($type, (string)$x['content']), '.'), rtrim(DnsFormatter::apiStoredForm($type, (string)$y['content']), '.'));
     }
 
     /**
@@ -239,16 +239,10 @@ class RecordManager implements RecordManagerInterface
         return RecordType::hasPriority(strtoupper($type)) ? $prio . ' ' . $content : $content;
     }
 
-    /** The content as the change log shows it: on the API backend the SVCB/HTTPS target dotted, as PowerDNS stores it */
+    /** The content as the change log shows it: on the API backend an SVCB, HTTPS, LP or MINFO target is dotted, as PowerDNS stores it */
     private function loggedContent(string $type, string $content): string
     {
         return $this->backendProvider->isApiBackend() ? DnsFormatter::withServiceTargetDot($type, $content) : $content;
-    }
-
-    /** The content as the API backend writes and reads it back: SVCB/HTTPS target dotted, hostname dots off */
-    private static function apiStoredForm(string $type, string $content): string
-    {
-        return DnsFormatter::stripTrailingDotFromContent($type, DnsFormatter::withServiceTargetDot($type, $content));
     }
 
     /** Types whose whole content is one or more domain names */
@@ -583,13 +577,18 @@ class RecordManager implements RecordManagerInterface
      *
      * @param array<string, mixed> $before Record row as stored before the edit
      * @param array<string, mixed> $after Record row as stored after the edit
+     * @param bool $apiBackend Compare content in the form the API backend stores, when one side may not be read back yet
      */
-    public static function recordFieldsDiffer(array $before, array $after): bool
+    public static function recordFieldsDiffer(array $before, array $after, bool $apiBackend = false): bool
     {
+        $content = static fn(array $row): string => $apiBackend
+            ? DnsFormatter::apiStoredForm(strtoupper((string)($row['type'] ?? '')), (string)($row['content'] ?? ''))
+            : (string)($row['content'] ?? '');
+
         // Rows come back as strings from PDO and as ints from the API, so compare by value
         return strtolower((string)($before['name'] ?? '')) !== strtolower((string)($after['name'] ?? ''))
             || strtoupper((string)($before['type'] ?? '')) !== strtoupper((string)($after['type'] ?? ''))
-            || (string)($before['content'] ?? '') !== (string)($after['content'] ?? '')
+            || $content($before) !== $content($after)
             || (int)($before['ttl'] ?? 0) !== (int)($after['ttl'] ?? 0)
             || (int)($before['prio'] ?? 0) !== (int)($after['prio'] ?? 0)
             || (int)($before['disabled'] ?? 0) !== (int)($after['disabled'] ?? 0);
@@ -728,7 +727,7 @@ class RecordManager implements RecordManagerInterface
         // SOA-EDIT-API, so an opted-out install must not send an identical replacement
         if (
             !$this->config->get('dns', 'bump_serial_on_unchanged_save', true)
-            && !self::recordFieldsDiffer($recordDetails, $submitted)
+            && !self::recordFieldsDiffer($recordDetails, $submitted, $this->backendProvider->isApiBackend())
         ) {
             return RecordWriteResult::unchanged();
         }
@@ -804,9 +803,9 @@ class RecordManager implements RecordManagerInterface
 
         $this->afterDelete($rid, $record, $zone);
         $zoneId = (int)$record['zid'];
-        // The RRset comment goes once no sibling record is left to carry it
+        // The RRset comment goes once no sibling is left; a linked one belongs to a record renamed away
         if (!$this->repositoryFactory->createRecordRepository()->hasSimilarRecords($zoneId, (string)$record['name'], (string)$record['type'], $rid)) {
-            $this->repositoryFactory->createRecordCommentRepository()->delete($zoneId, (string)$record['name'], (string)$record['type']);
+            $this->repositoryFactory->createRecordCommentRepository()->deleteLegacyComment($zoneId, (string)$record['name'], (string)$record['type']);
         }
 
         if ($finalizeZone) {
@@ -921,7 +920,7 @@ class RecordManager implements RecordManagerInterface
         }
         // Deleting the old set used to take its RRset comment along; the API backend clears it in the same write
         if ($existing !== [] && !$this->backendProvider->isApiBackend()) {
-            $this->repositoryFactory->createRecordCommentRepository()->delete($zoneId, $setName, $type);
+            $this->repositoryFactory->createRecordCommentRepository()->deleteLegacyComment($zoneId, $setName, $type);
         }
         $zoneName = $this->domainRepository->getDomainNameById($zoneId);
         foreach ($prepared as $i => $r) {

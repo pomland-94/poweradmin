@@ -28,8 +28,7 @@ use PHPUnit\Framework\TestCase;
 use Poweradmin\Domain\Config\ConfigurationInterface;
 use Poweradmin\Domain\Repository\RecordRepositoryInterface;
 use Poweradmin\Domain\Port\AuditLoggerInterface;
-use Poweradmin\Domain\Port\BackendCapabilitiesInterface;
-use Poweradmin\Domain\Port\RecordReadBackendInterface;
+use Poweradmin\Domain\Port\DnsBackendProviderInterface;
 use Poweradmin\Domain\Port\TransactionInterface;
 use Poweradmin\Domain\Service\Dns\RecordManagerInterface;
 use Poweradmin\Domain\Service\Dns\RecordWriteResult;
@@ -46,7 +45,7 @@ class RRSetReplaceServiceTest extends TestCase
     private const ZONE_NAME = 'example.com';
 
     private TransactionInterface&MockObject $transaction;
-    private BackendCapabilitiesInterface&MockObject $backend;
+    private DnsBackendProviderInterface&MockObject $backend;
     private DnsRecordValidationServiceInterface&MockObject $validator;
     private RecordRepositoryInterface&MockObject $records;
     private RecordManagerInterface&MockObject $manager;
@@ -72,7 +71,7 @@ class RRSetReplaceServiceTest extends TestCase
             });
         }
 
-        $this->backend = $this->createMock(BackendCapabilitiesInterface::class);
+        $this->backend = $this->createMock(DnsBackendProviderInterface::class);
         $this->backend->method('supportsLocalWriteTransaction')->willReturn(true);
 
         $this->validator = $this->createMock(DnsRecordValidationServiceInterface::class);
@@ -99,7 +98,7 @@ class RRSetReplaceServiceTest extends TestCase
             $this->calls[] = 'replace:' . implode(',', array_column($existing, 'id')) . '>' . implode(',', array_column($records, 'content'));
             return $this->replaceOutcome ?? ['write' => RecordWriteResult::ok(), 'content' => null, 'ids' => [99]];
         });
-        $this->manager->method('finalizeZone')->willReturnCallback(function () {
+        $this->manager->method('finalizeZone')->willReturnCallback(function (): void {
             $this->calls[] = 'finalizeZone';
         });
 
@@ -211,6 +210,27 @@ class RRSetReplaceServiceTest extends TestCase
         $this->assertContains('updateSOASerial', $this->calls);
     }
 
+    public function testAnUnchangedReplaceIgnoresTheTargetDotOnlyOnTheApiBackend(): void
+    {
+        $this->bumpOnUnchangedSave = false;
+        $this->existing = [
+            ['id' => 5, 'content' => '10 a.example.com.', 'ttl' => 300, 'prio' => 0, 'disabled' => 0],
+            ['id' => 6, 'content' => '20 b.example.com.', 'ttl' => 300, 'prio' => 0, 'disabled' => 0],
+        ];
+        $input = self::input(['20 b.example.com', '10 a.example.com']);
+
+        // SQL mode stores the content as typed, so the dot is a change there
+        $this->service()->replace(self::ZONE_ID, self::ZONE_NAME, 'www.example.com', 'LP', 300, $input);
+        $this->assertContains('add:10 a.example.com', $this->calls);
+
+        $this->calls = [];
+        $this->useApiBackend();
+        $result = $this->service()->replace(self::ZONE_ID, self::ZONE_NAME, 'www.example.com', 'LP', 300, $input);
+
+        $this->assertTrue($result['success']);
+        $this->assertSame(['validate:20 b.example.com', 'validate:10 a.example.com'], $this->calls);
+    }
+
     public function testAnUnchangedReplaceIsStillWrittenByDefault(): void
     {
         $this->existing = [['id' => 5, 'content' => '192.0.2.1', 'ttl' => 300, 'prio' => 0, 'disabled' => 0]];
@@ -230,7 +250,7 @@ class RRSetReplaceServiceTest extends TestCase
 
     public function testNoTransactionIsOpenedWhenTheBackendCannotWrapWrites(): void
     {
-        $this->backend = $this->createMock(BackendCapabilitiesInterface::class);
+        $this->backend = $this->createMock(DnsBackendProviderInterface::class);
         $this->backend->method('supportsLocalWriteTransaction')->willReturn(false);
 
         $result = $this->service()->replace(self::ZONE_ID, self::ZONE_NAME, 'www.example.com', 'A', 300, self::input(['192.0.2.1']));
@@ -384,7 +404,7 @@ class RRSetReplaceServiceTest extends TestCase
 
     private function useApiBackend(): void
     {
-        $this->backend = $this->createMock(BackendCapabilitiesInterface::class);
+        $this->backend = $this->createMock(DnsBackendProviderInterface::class);
         $this->backend->method('supportsLocalWriteTransaction')->willReturn(false);
         $this->backend->method('isApiBackend')->willReturn(true);
     }
@@ -549,12 +569,24 @@ class RRSetReplaceServiceTest extends TestCase
         $this->assertSame(['validate:192.0.2.2', 'validate:192.0.2.1', 'replace:1,2,3>192.0.2.2,192.0.2.1'], $this->calls);
     }
 
+    public function testPreviewTreatsEquivalentApiBackendContentAsUnchanged(): void
+    {
+        $this->useApiBackend();
+        $this->backend->method('readRecordsByName')->willReturn([
+            ['id' => 5, 'content' => '10 a.example.com.', 'ttl' => 300, 'prio' => 0, 'disabled' => 0],
+        ]);
+        $this->records->expects($this->never())->method('getRRSetRecords');
+        $result = $this->service()->replace(self::ZONE_ID, self::ZONE_NAME, 'www.example.com', 'LP', 300, self::input(['10 a.example.com']), true);
+
+        $this->assertTrue($result['success']);
+        $this->assertSame([], $result['changes']['added']);
+        $this->assertSame([], $result['changes']['removed']);
+        $this->assertSame(['10 a.example.com.'], array_column($result['changes']['unchanged'], 'content'));
+    }
+
     public function testPreviewDoesNotReportAFailedBackendReadAsAnEmptySet(): void
     {
-        $backend = $this->createMockForIntersectionOfInterfaces([BackendCapabilitiesInterface::class, RecordReadBackendInterface::class]);
-        $this->assertInstanceOf(BackendCapabilitiesInterface::class, $backend);
-        $this->assertInstanceOf(RecordReadBackendInterface::class, $backend);
-        $this->backend = $backend;
+        $this->backend = $this->createMock(DnsBackendProviderInterface::class);
         $this->backend->method('isApiBackend')->willReturn(true);
         $this->backend->method('readRecordsByName')->willReturn(null);
         $this->manager->expects($this->never())->method('replaceRRSet');

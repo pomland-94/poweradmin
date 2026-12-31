@@ -41,6 +41,7 @@ use Poweradmin\Domain\Service\Dns\RecordWriteResult;
 use Poweradmin\Domain\Service\Dns\ReverseRecordCreator;
 use Poweradmin\Domain\Service\Dns\SOARecordManagerInterface;
 use Poweradmin\Domain\Service\Zone\ChangeApprovalPolicy;
+use Poweradmin\Domain\Service\Zone\RecordCommentCarrier;
 use Poweradmin\Domain\Utility\DnsHelper;
 use Poweradmin\Domain\Utility\DnsIdnService;
 use Poweradmin\Domain\Utility\RecordIdHelper;
@@ -83,6 +84,8 @@ class RecordEditService
 
         $name = DnsHelper::restoreZoneSuffix(DnsIdnService::toPunycode($request->name), $request->zoneName);
         $content = DnsIdnService::convertContentToPunycode($request->type, $request->content);
+        // Read before the write: the API drops the old RRset, comment included, with its last record
+        $carried = $this->commentToCarry($request, $name);
 
         $written = $this->recordManager->editRecord([
             'rid' => $request->recordId,
@@ -129,7 +132,7 @@ class RecordEditService
         } else {
             $this->audit->logRecordEdit($request->zoneId, $request->current, $stored);
         }
-        $this->storeComment($request, $stored, $recordId);
+        $this->storeComment($request, $stored, $recordId, $carried);
 
         return new RecordEditResult($written, $recordId, $stored, $ptrUpdated, $ptrMessage);
     }
@@ -244,11 +247,11 @@ class RecordEditService
 
     /**
      * Stores the supplied comment against the record (and its PTR/A counterpart when
-     * the install syncs them); without one, a renamed record keeps its RRset comment.
+     * the install syncs them); without one, a renamed record takes its RRset comment along.
      *
      * @param array<string, mixed> $stored
      */
-    private function storeComment(RecordEditRequest $request, array $stored, int|string $recordId): void
+    private function storeComment(RecordEditRequest $request, array $stored, int|string $recordId, ?RecordComment $carried): void
     {
         if ($request->comment !== null) {
             $this->comments->updateCommentForRecord(
@@ -266,23 +269,32 @@ class RecordEditService
             return;
         }
 
+        $this->commentCarrier()->carry(
+            $carried,
+            $request->zoneId,
+            (string)($request->current['name'] ?? ''),
+            (string)($request->current['type'] ?? ''),
+            (string)$stored['name'],
+            (string)$stored['type'],
+            $recordId,
+            $request->username
+        );
+    }
+
+    private function commentToCarry(RecordEditRequest $request, string $newName): ?RecordComment
+    {
         $oldName = (string)($request->current['name'] ?? '');
         $oldType = (string)($request->current['type'] ?? '');
-        if ($oldName === (string)$stored['name'] && $oldType === (string)$stored['type']) {
-            return;
+        if ($request->comment !== null || ($oldName === $newName && $oldType === $request->type)) {
+            return null;
         }
 
-        $existing = $this->comments->findComment($request->zoneId, $oldName, $oldType);
-        if ($existing !== null) {
-            $this->comments->updateComment(
-                $request->zoneId,
-                $oldName,
-                $oldType,
-                (string)$stored['name'],
-                (string)$stored['type'],
-                $existing->getComment(),
-                $request->username
-            );
-        }
+        return $this->commentCarrier()->commentToCarry($request->zoneId, $oldName, $oldType, fn(): array => ['name' => $newName, 'type' => $request->type]);
+    }
+
+    /** One per call: a single edit has no earlier moves to remember. */
+    private function commentCarrier(): RecordCommentCarrier
+    {
+        return new RecordCommentCarrier($this->comments, $this->records);
     }
 }

@@ -266,6 +266,11 @@ final class ApiRecordRepository implements RecordRepositoryInterface
         return $this->backendProvider->getRecordsByName($domainId, $name, $type);
     }
 
+    public function readRecordsByName(int $domainId, string $name, ?string $type = null): ?array
+    {
+        return $this->backendProvider->readRecordsByName($domainId, $name, $type);
+    }
+
     public function getRecordsAtOrUnder(int $domainId, string $name): array
     {
         $name = rtrim($name, '.');
@@ -324,7 +329,7 @@ final class ApiRecordRepository implements RecordRepositoryInterface
 
     public function getNewRecordId(int $domainId, string $name, string $type, string $content): int|string|null
     {
-        // The write dotted an SVCB or HTTPS target, and PowerDNS reads it back that way
+        // The write dotted an SVCB, HTTPS, LP or MINFO target, and PowerDNS reads it back that way
         $content = ApiDnsBackendProvider::withServiceTargetDot($type, $content);
         $records = $this->backendProvider->getRecordsByName($domainId, $name, $type);
         foreach ($records as $r) {

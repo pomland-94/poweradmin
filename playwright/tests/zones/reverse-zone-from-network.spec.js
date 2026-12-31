@@ -17,7 +17,6 @@ test.describe('Reverse zone creation from network input (#1323)', () => {
   const ipv4Network = `10.250.${octet}.0/24`;
   const ipv4ReverseZone = `${octet}.250.10.in-addr.arpa`;
   const ipv6Network = '2001:db8:beef::/48';
-  const ipv6Display = '2001:db8:beef';
   // The zone the network expands to. Cleanup resolves zones by name, and the
   // display string above is not one, so the zone would otherwise be left behind
   // and the next run would fail because it already exists.
@@ -52,9 +51,10 @@ test.describe('Reverse zone creation from network input (#1323)', () => {
     await page.locator('[data-testid="add-zone-button"]').click();
     await page.waitForLoadState('networkidle');
 
-    // The network must be classified as reverse, so we land on the reverse list.
-    await expect(page).toHaveURL(/\/zones\/reverse/);
-    await expect(page.locator(`tr:has-text("${ipv4ReverseZone}")`)).toBeVisible();
+    // The new zone's records page opens, named as the reverse zone the network maps to.
+    await expect(page).toHaveURL(/\/zones\/\d+\/edit/);
+    await expect(page.locator('body')).toContainText(ipv4ReverseZone);
+    await expect(page.locator('[data-testid="system-message"]')).toContainText(/added successfully/i);
 
     // It must not have leaked into the forward zone list.
     await page.goto('/zones/forward?letter=all');
@@ -72,8 +72,8 @@ test.describe('Reverse zone creation from network input (#1323)', () => {
     await page.locator('[data-testid="add-zone-button"]').click();
     await page.waitForLoadState('networkidle');
 
-    await expect(page).toHaveURL(/\/zones\/reverse/);
-    await expect(page.locator('body')).toContainText(ipv6Display);
+    await expect(page).toHaveURL(/\/zones\/\d+\/edit/);
+    await expect(page.locator('body')).toContainText(ipv6ReverseZone);
   });
 
   test('non-network, non-reverse input is rejected instead of creating a forward zone', async ({ page }) => {

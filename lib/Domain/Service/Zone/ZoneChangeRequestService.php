@@ -135,6 +135,9 @@ class ZoneChangeRequestService
                 $errors[] = sprintf('Record %s was not found in this zone.', (string)$editRow->rid);
                 continue;
             }
+            if ($this->differsOnlyInStoredForm($change, $before)) {
+                continue;
+            }
 
             $row = $change->record;
             // Uppercased after the change check, as the direct save does, so a lowercase stored type validates
@@ -168,6 +171,24 @@ class ZoneChangeRequestService
         }
 
         return $this->store($submission->zoneId, $submission->zoneName, ZoneChangeRequest::KIND_RECORDS, $submission->userId, $submission->username, $comment, $submission->serial, $actions, $zoneComment);
+    }
+
+    /**
+     * The API backend stores one form of a name, so a row that only adds or drops its dot changes nothing.
+     *
+     * @param array<string, mixed> $before
+     */
+    private function differsOnlyInStoredForm(ZoneEditRowChange $change, array $before): bool
+    {
+        $type = strtoupper(trim((string)$change->record['type']));
+        $typed = (string)$change->record['content'];
+        $stored = (string)($before['content'] ?? '');
+
+        // A name ending in two dots is invalid, so it goes on to validation
+        return $this->backend->isApiBackend()
+            && !str_ends_with($typed, '..')
+            && DnsFormatter::apiStoredForm($type, $typed) === DnsFormatter::apiStoredForm($type, $stored)
+            && !$change->log->hasChanged(['content' => $stored] + $change->record);
     }
 
     /**
@@ -378,6 +399,10 @@ class ZoneChangeRequestService
             if (RecordManager::sameContent($type, $content, $storedContent)) {
                 return true;
             }
+            // The API backend stores one form of a name, so a filed one without its dot is the same record
+            if ($this->backend->isApiBackend() && RecordManager::sameContent($type, DnsFormatter::apiStoredForm($type, $content), DnsFormatter::apiStoredForm($type, $storedContent))) {
+                return true;
+            }
             // An older KX, AFSDB or NID row kept its number only in prio
             $folded = RecordType::contentWithPreference($type, $storedContent, (int)($stored['prio'] ?? 0));
             if ($folded !== $storedContent && RecordManager::sameContent($type, $content, $folded)) {
@@ -530,6 +555,7 @@ class ZoneChangeRequestService
     private function replayActions(ZoneChangeRequest $request, int $reviewerId, string $reviewerName, bool $rolledBackOnFailure, bool &$recordsWritten, array $vacated = []): ?array
     {
         $applied = [];
+        $this->zoneEdit->startSave();
         foreach ($request->actions as $index => $action) {
             $result = $this->applyAction($request, $action, $reviewerId, $reviewerName, $vacated);
             if (!$result->success) {
@@ -720,7 +746,7 @@ class ZoneChangeRequestService
             return null;
         }
         foreach ($this->records->getRecordsByName($zoneId, $name, $type) as $row) {
-            if (!RecordManager::recordFieldsDiffer($wanted, $row)) {
+            if (!RecordManager::recordFieldsDiffer($wanted, $row, $this->backend->isApiBackend())) {
                 return $row;
             }
         }

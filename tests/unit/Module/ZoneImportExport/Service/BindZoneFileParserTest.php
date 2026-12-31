@@ -2,7 +2,9 @@
 
 namespace Poweradmin\Tests\Unit\Module\ZoneImportExport\Service;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Poweradmin\Domain\Model\RecordType;
 use Poweradmin\Domain\Service\Dns\BindZoneFileGenerator;
 use Poweradmin\Domain\Service\DnsValidation\CAARecordValidator;
 use Poweradmin\Domain\Service\DnsValidation\HINFORecordValidator;
@@ -21,6 +23,34 @@ class BindZoneFileParserTest extends TestCase
     protected function setUp(): void
     {
         $this->parser = new BindZoneFileParser(300);
+    }
+
+    public function testAnOriginOfTheLongestAllowedLengthIsAccepted(): void
+    {
+        $origin = str_repeat('a.', 126) . 'a';
+        $this->assertSame(253, strlen($origin));
+
+        $parsed = $this->parser->parse("\$ORIGIN $origin.\nwww IN A 192.0.2.1\n");
+
+        $this->assertSame($origin, $parsed->getOrigin());
+    }
+
+    #[DataProvider('overlongOrigins')]
+    public function testAnOverlongOriginRejectsTheWholeFile(string $directives): void
+    {
+        $this->expectException(\LengthException::class);
+
+        $this->parser->parse("\$ORIGIN example.com.\n" . $directives . "www IN A 192.0.2.1\n");
+    }
+
+    /** @return array<string, array{string}> */
+    public static function overlongOrigins(): array
+    {
+        return [
+            'stated in full' => ['$ORIGIN ' . str_repeat('a.', 126) . "aa.\n"],
+            // 241 + 1 + 'example.com' is 253, so one more label goes over
+            'reached by a relative name' => ['$ORIGIN ' . str_repeat('a.', 120) . "a\n\$ORIGIN b\n"],
+        ];
     }
 
     public function testParseSimpleZoneFile(): void
@@ -628,6 +658,26 @@ ZONE;
 
         $this->assertEquals('AAAA', $records[0]->type);
         $this->assertEquals('2001:db8::1', $records[0]->content);
+    }
+
+    public function testLoneCarriageReturnsEndLines(): void
+    {
+        $zone = "\$ORIGIN example.com.\n\$TTL 3600\n@ IN SOA ns1 host (\n 1 ; serial\n 2 3 4 5 )\n@ IN NS ns1\n\nwww IN TXT \"a;b\" ; note\n";
+
+        $expected = (new BindZoneFileParser())->parse($zone);
+        $result = (new BindZoneFileParser())->parse(str_replace("\n", "\r", $zone));
+
+        $this->assertCount(3, $expected->getRecords());
+        $this->assertEquals($expected, $result);
+    }
+
+    public function testStrayCarriageReturnDoesNotSplitALineOfAnLfFile(): void
+    {
+        $result = (new BindZoneFileParser())->parse("\$ORIGIN example.com.\nwww 300 IN TXT \"one\rtwo\"\n");
+
+        $this->assertCount(1, $result->getRecords());
+        $this->assertSame([], $result->getWarnings());
+        $this->assertSame("\"one two\"", $result->getRecords()[0]->content);
     }
 
     public function testParseUnsupportedDirectiveWarning(): void
@@ -2706,6 +2756,84 @@ ZONE;
         $this->assertSame('"a)" "b("', $records[0]->content);
     }
 
+    #[DataProvider('luaParenthesesProvider')]
+    public function testLuaScriptKeepsItsParentheses(string $line, string $content): void
+    {
+        $parsed = $this->parser->parse("\$ORIGIN example.com.\n$line\nnext 300 IN A 192.0.2.9\n");
+
+        $this->assertSame([], $parsed->getWarnings());
+        $this->assertSame(
+            [['LUA', $content], ['A', '192.0.2.9']],
+            array_map(fn(ParsedRecord $r): array => [$r->type, $r->content], $parsed->getRecords())
+        );
+    }
+
+    public static function luaParenthesesProvider(): array
+    {
+        $script = "ifportup(443, {'192.0.2.1', '192.0.2.2'})";
+
+        return [
+            'unquoted script' => ["www 300 IN LUA A $script", "A $script"],
+            'no record type word' => ["www 300 IN LUA $script", $script],
+            'space before the parenthesis' => ["www LUA A ifportup (443, {\"192.0.2.1\"})", "A ifportup (443, {\"192.0.2.1\"})"],
+            'owner left out, function definition' => ["\tLUA A function f(a) return g(a) end", 'A function f(a) return g(a) end'],
+            'lowercase type, TTL with a unit' => ["www IN 5m lua A $script", "A $script"],
+            'comment after the script' => ["www IN LUA A $script ; note (x)", "A $script"],
+            'opening parenthesis in single quotes' => ["www IN LUA A foo('(')", "A foo('(')"],
+            'closing parenthesis in single quotes' => ["www IN LUA A foo(')')", "A foo(')')"],
+            'script over two lines' => ["www IN LUA A ifportup(443,\n    {'192.0.2.1'})", "A ifportup(443, {'192.0.2.1'})"],
+            'script grouped on one line' => ["www IN LUA A ( $script )", "A $script"],
+            'script grouped over lines' => ["www IN LUA A (\n    $script )", "A $script"],
+            'type and script grouped over lines' => ["www IN LUA (\n    A $script )", "A $script"],
+            'quoted script grouped on one line' => ["www IN LUA A ( \"$script\" )", "A \"$script\""],
+            'quoted script grouped over lines' => ["www IN LUA A (\n    \"$script\"\n    )", "A \"$script\""],
+            'second string grouped' => ['www IN LUA A "part1" ( "part2" )', 'A "part1" "part2"'],
+            'generic content grouped' => ["www IN LUA \\# 4 ( abcd\n    ef01 )", '\\# 4 abcd ef01'],
+        ];
+    }
+
+    #[DataProvider('unbalancedLuaGroupingProvider')]
+    public function testUnbalancedLuaGroupingDoesNotSwallowTheNextRecord(string $line): void
+    {
+        $records = $this->parser->parse("\$ORIGIN example.com.\n$line\nnext 300 IN A 192.0.2.9\n")->getRecords();
+
+        $this->assertSame(['www.example.com', 'next.example.com'], array_map(fn(ParsedRecord $r): string => $r->name, $records));
+        $this->assertSame('192.0.2.9', $records[1]->content);
+    }
+
+    public static function unbalancedLuaGroupingProvider(): array
+    {
+        return [
+            'parenthesis in single quotes' => ["www IN LUA A ( foo('(') )"],
+            'script cut at a semicolon' => ['www IN LUA A ( f(x); g(y) )'],
+            'group not closed' => ['www IN LUA A ( f(x)'],
+            'closing parenthesis on its own line' => ["www IN LUA A (\n    f(x)\n    )"],
+        ];
+    }
+
+    public function testParenthesesOfOtherTypesNextToTheWordLuaAreStripped(): void
+    {
+        $parsed = $this->parser->parse("\$ORIGIN example.com.\nlua IN TXT foo(bar)\nwww IN TXT LUA foo(bar)\n");
+
+        $this->assertSame(['"foo" "bar"', '"LUA" "foo" "bar"'], array_map(fn(ParsedRecord $r): string => $r->content, $parsed->getRecords()));
+    }
+
+    public function testUnquotedLuaScriptSurvivesExportAndImport(): void
+    {
+        $content = "A ifportup(443, {'192.0.2.1', '192.0.2.2'})";
+        $records = [
+            ['name' => 'on.example.com', 'type' => 'LUA', 'content' => $content, 'ttl' => 300, 'prio' => 0, 'disabled' => 0],
+            ['name' => 'off.example.com', 'type' => 'LUA', 'content' => $content, 'ttl' => 300, 'prio' => 0, 'disabled' => 1],
+        ];
+
+        $parsed = $this->parser->parse((new BindZoneFileGenerator())->generate('example.com', $records, false, true));
+
+        $this->assertSame(
+            [[$content, false], [$content, true]],
+            array_map(fn(ParsedRecord $r): array => [$r->content, $r->disabled], $parsed->getRecords())
+        );
+    }
+
     public function testEscapedBackslashBeforeQuoteEndsTheQuotedString(): void
     {
         $content = "\$ORIGIN example.com.\n"
@@ -2882,5 +3010,180 @@ ZONE;
             array_map(fn($r) => $r->name, $result->getRecords())
         );
         $this->assertCount(3, $result->getWarnings());
+    }
+
+    #[DataProvider('zoneNamesByFile')]
+    public function testTheZoneNameDoesNotFollowTheLastOriginLine(?string $expected, string $content): void
+    {
+        $this->assertSame($expected, $this->parser->parse($content)->getOrigin());
+    }
+
+    public static function zoneNamesByFile(): array
+    {
+        $soa = "IN SOA ns1.example.com. host.example.com. 1 7200 3600 604800 300\n";
+
+        return [
+            'child origin after the SOA' => ['example.com', "\$ORIGIN example.com.\n@ 300 {$soa}\$ORIGIN sub.example.com.\nwww 300 IN A 192.0.2.1\n"],
+            'SOA under the root origin, then child origins' => [
+                'example.com',
+                "\$ORIGIN .\nexample.com 300 {$soa}\$ORIGIN example.com.\nwww 300 IN A 192.0.2.1\n\$ORIGIN sub.example.com.\nwww 300 IN A 192.0.2.2\n",
+            ],
+            'only the root origin' => ['example.com', "\$ORIGIN .\nexample.com 300 {$soa}www.example.com 300 IN A 192.0.2.1\n"],
+            'SOA under the parent origin' => ['example.com', "\$ORIGIN com.\nexample 300 {$soa}\$ORIGIN example.com.\nwww 300 IN A 192.0.2.1\n"],
+            'full SOA owner without an origin' => ['example.com', "example.com. 300 {$soa}a.sub.example.com. 300 IN A 192.0.2.1\n"],
+            'SOA owner missing its trailing dot' => ['example.com', "\$ORIGIN example.com.\nexample.com 300 {$soa}www 300 IN A 192.0.2.1\n"],
+            'two SOA records, the first one counts' => ['example.com', "\$ORIGIN example.com.\n@ 300 {$soa}\$ORIGIN sub.example.com.\n@ 300 {$soa}"],
+            'root zone' => [null, "\$ORIGIN .\n@ 300 {$soa}com. 300 IN NS a.gtld-servers.net.\na.gtld-servers.net. 300 IN A 192.0.2.1\n"],
+            'relative SOA owner without an origin, full record names' => ['example.com', "@ 300 {$soa}www.example.com. 300 IN A 192.0.2.1\nexample.com. 300 IN A 192.0.2.1\n"],
+            'relative SOA owner without an origin' => [null, "@ 300 {$soa}www 300 IN A 192.0.2.1\n"],
+            'no SOA, child origin last' => ['example.com', "\$ORIGIN example.com.\nwww 300 IN A 192.0.2.1\n\$ORIGIN sub.example.com.\nwww 300 IN A 192.0.2.2\n"],
+            'no SOA, child origin first' => ['example.com', "\$ORIGIN sub.example.com.\nwww 300 IN A 192.0.2.1\n\$ORIGIN example.com.\nwww 300 IN A 192.0.2.2\n"],
+            'no SOA, only the root origin' => ['example.com', "\$ORIGIN .\nexample.com 300 IN A 192.0.2.1\nwww.example.com 300 IN A 192.0.2.2\n"],
+            'no SOA, bare TLD origin last' => ['example.com', "\$ORIGIN example.com.\nwww 300 IN A 192.0.2.1\n\$ORIGIN com.\nexample 300 IN A 192.0.2.2\n"],
+            'exported view variant' => ['example.com..internal', "\$ORIGIN example.com..internal.\nexample.com. 300 {$soa}www.example.com. 300 IN A 192.0.2.1\n"],
+        ];
+    }
+
+    // --- LP, MINFO, MR, LUA and other less common types ---
+
+    public function testEveryTypeWithAValidatorIsRead(): void
+    {
+        $known = (new \ReflectionClassConstant(BindZoneFileParser::class, 'KNOWN_TYPES'))->getValue();
+        $types = array_filter(
+            (new \ReflectionClass(RecordType::class))->getConstants(),
+            fn($value, $name) => $value === $name && class_exists("Poweradmin\\Domain\\Service\\DnsValidation\\{$name}RecordValidator"),
+            ARRAY_FILTER_USE_BOTH
+        );
+
+        $this->assertContains('LUA', $types);
+        $this->assertSame([], array_values(array_diff($types, $known)));
+    }
+
+    /** @return array<string, array{0: string, 1: string}> */
+    public static function lessCommonTypeProvider(): array
+    {
+        return [
+            'LUA' => ['LUA A "ifportup(443, {\'192.0.2.1\', \'192.0.2.2\'}) ; return x"', 'A "ifportup(443, {\'192.0.2.1\', \'192.0.2.2\'}) ; return x"'],
+            'L32' => ['L32 10 10.1.2.0', '10 10.1.2.0'],
+            'L64' => ['L64 10 2001:0DB8:1140:1000', '10 2001:0DB8:1140:1000'],
+            'RKEY' => ['RKEY 0 3 8 AwEAAa==', '0 3 8 AwEAAa=='],
+            'WALLET quoted' => ['WALLET "BTC" "bc1q xyz"', '"BTC" "bc1q xyz"'],
+            'WALLET unquoted' => ['WALLET BTC bc1qxyz', '"BTC" "bc1qxyz"'],
+            'RESINFO unquoted' => ['RESINFO qnamemin exterr=15-17', '"qnamemin" "exterr=15-17"'],
+            'HHIT' => ['HHIT AQIDBA==', 'AQIDBA=='],
+            'BRID' => ['BRID AQIDBA==', 'AQIDBA=='],
+            'LP relative' => ['LP 10 l64', '10 l64.example.org.'],
+            'LP origin' => ['LP 10 @', '10 example.org.'],
+            'LP full' => ['LP 10 l64.example.net.', '10 l64.example.net.'],
+            'LP root' => ['LP 10 .', '10 .'],
+            'MINFO relative' => ['MINFO admin errors', 'admin.example.org errors.example.org'],
+            'MINFO origin and root' => ['MINFO @ .', 'example.org .'],
+            'MINFO full' => ['MINFO a.example.net. b.example.net.', 'a.example.net b.example.net'],
+            'MR relative' => ['MR new', 'new.example.org.'],
+            'MR full' => ['MR new.example.net.', 'new.example.net.'],
+        ];
+    }
+
+    #[DataProvider('lessCommonTypeProvider')]
+    public function testLessCommonTypesAreRead(string $rdata, string $expected): void
+    {
+        $parsed = $this->parser->parse("\$ORIGIN example.org.\nhost 3600 IN $rdata\n");
+
+        $this->assertSame([], $parsed->getWarnings());
+        $this->assertSame([$expected], array_map(fn($r) => $r->content, $parsed->getRecords()));
+    }
+
+    public function testLpMinfoAndMrWithoutOriginAreResolvedAtImport(): void
+    {
+        $records = $this->parser->parse("a IN LP 10 l64\na IN MINFO admin @\na IN MR new\n")->getRecords();
+
+        $this->assertSame(
+            ['10 l64.example.org.', 'admin.example.org example.org', 'new.example.org.'],
+            array_map(fn($r) => BindZoneFileParser::resolveKeptOrigin($r->type, $r->content, 'example.org'), $records)
+        );
+    }
+
+    public function testExportedLessCommonTypesSurviveARoundTrip(): void
+    {
+        $stored = [
+            ['LP', '10 l64.example.net.', '10 l64.example.net.'],
+            ['LP', '20 l64.example.com', '20 l64.example.com.'],
+            ['MINFO', 'a.example.net b.example.com', 'a.example.net b.example.com'],
+            ['MINFO', '. .', '. .'],
+            ['MR', 'new.example.net.', 'new.example.net.'],
+            ['LUA', 'TXT "; if (x) then return \'a  b\' end"', 'TXT "; if (x) then return \'a  b\' end"'],
+            ['L32', '10 192.0.2.1', '10 192.0.2.1'],
+            ['MR', '\\# 1 00', '\\# 1 00'],
+            ['WALLET', '"BTC" "bc1q xyz"', '"BTC" "bc1q xyz"'],
+        ];
+        $rows = array_map(fn($r) => ['name' => 'host.example.com', 'type' => $r[0], 'content' => $r[1], 'ttl' => 3600, 'prio' => 0], $stored);
+
+        $parsed = $this->parser->parse((new BindZoneFileGenerator())->generate('example.com', $rows));
+
+        $this->assertSame([], $parsed->getWarnings());
+        $this->assertSame(array_map(fn($r) => [$r[0], $r[2]], $stored), array_map(fn($r) => [$r->type, $r->content], $parsed->getRecords()));
+    }
+
+    public function testOldPoweradminExportKeepsLpMinfoAndMrNamesAsWritten(): void
+    {
+        $content = ";; Zone: example.com.\n;; Exported: 2026-01-01 10:00:00\n\$ORIGIN example.com.\n"
+            . "h 3600 IN LP 10 l64.example.net\nh 3600 IN MINFO a.example.net b.example.net\nh 3600 IN MR new.example.net\n";
+
+        $this->assertSame(
+            ['10 l64.example.net', 'a.example.net b.example.net', 'new.example.net'],
+            array_map(fn($r) => $r->content, $this->parser->parse($content)->getRecords())
+        );
+    }
+
+    public function testStoredNameDotsOfLpMinfoAndMrAreIgnored(): void
+    {
+        $this->assertTrue(BindZoneFileParser::sameButNameDots('LP', '10 l64.example.net.', '10 l64.example.net'));
+        $this->assertTrue(BindZoneFileParser::sameButNameDots('MINFO', 'a.example.net b.example.net', 'a.example.net. b.example.net.'));
+        $this->assertTrue(BindZoneFileParser::sameButNameDots('MR', 'new.example.net.', 'new.example.net'));
+        $this->assertFalse(BindZoneFileParser::sameButNameDots('LP', '10 l64.example.net.', '20 l64.example.net'));
+    }
+
+    #[DataProvider('lessCommonTypeProvider')]
+    public function testImportedLessCommonTypesPassTheirValidators(string $rdata): void
+    {
+        $dependency = new HostnameValidator(new HostnamePolicy(true, true));
+        $record = $this->parser->parse("\$ORIGIN example.org.\nhost 3600 IN $rdata\n")->getRecords()[0];
+        $class = "Poweradmin\\Domain\\Service\\DnsValidation\\{$record->type}RecordValidator";
+        $result = (new $class($dependency))->validate($record->content, 'host.example.org', 0, 3600, 86400);
+
+        $this->assertTrue($result->isValid(), $record->content . ': ' . implode(' ', $result->getErrors()));
+        $this->assertSame($record->content, $result->getData()['content']);
+    }
+
+    public function testGenericContentOfWalletAndResinfoIsNotTurnedIntoStrings(): void
+    {
+        $records = $this->parser->parse("\$ORIGIN example.org.\nh IN WALLET \\# 3 010203\nh IN RESINFO \\# 3 010203\n")->getRecords();
+
+        $this->assertSame(['\\# 3 010203', '\\# 3 010203'], array_map(fn($r) => $r->content, $records));
+    }
+
+    public function testGenericContentOfLpMinfoAndMrIsKeptAsWritten(): void
+    {
+        $records = $this->parser->parse("\$ORIGIN example.org.\nh IN LP \\# 4 000a0000\nh IN MINFO \\# 2 0000\nh IN MR \\# 1 00\n")->getRecords();
+
+        $this->assertSame(['\\# 4 000a0000', '\\# 2 0000', '\\# 1 00'], array_map(fn($r) => $r->content, $records));
+    }
+
+    public function testByte0xA0InsideALetterIsNotReadAsWhitespace(): void
+    {
+        $locale = setlocale(LC_CTYPE, '0');
+        // \s follows the locale once setlocale() has run, as it has in the application
+        setlocale(LC_CTYPE, 'en_US.UTF-8', 'C.UTF-8');
+        try {
+            $result = (new BindZoneFileParser())->parse("\$ORIGIN example.com.\n\$TTL 3600\nt IN TXT voil\xC3\xA0\n\$ORIGIN voil\xC3\xA0.example.com.\nwww IN A 192.0.2.1\n");
+        } finally {
+            setlocale(LC_CTYPE, $locale);
+        }
+
+        $records = array_map(fn($record) => [$record->name, $record->type, $record->content], $result->getRecords());
+        $this->assertSame([
+            ['t.example.com', 'TXT', "\"voil\xC3\xA0\""],
+            ["www.voil\xC3\xA0.example.com", 'A', '192.0.2.1'],
+        ], $records);
     }
 }

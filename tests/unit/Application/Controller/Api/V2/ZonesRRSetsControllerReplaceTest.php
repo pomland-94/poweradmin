@@ -740,7 +740,16 @@ class ZonesRRSetsControllerReplaceTest extends V2ControllerTestCase
 
     public function testPreviewRequiresViewScope(): void
     {
+        $this->permissions->method('canViewZone')->willReturn(true);
         $this->scope = new ApiKeyScope(null, [ApiKeyScope::OP_CREATE, ApiKeyScope::OP_UPDATE, ApiKeyScope::OP_DELETE], false);
+        $this->replacer->expects($this->never())->method('replace');
+        $response = $this->replace(['dry_run' => true, 'name' => 'www', 'type' => 'A', 'records' => [['content' => '192.0.2.1']]]);
+        $this->assertSame(403, $response->getStatusCode());
+    }
+
+    public function testPreviewRequiresZoneViewPermission(): void
+    {
+        $this->permissions->method('canViewZone')->willReturn(false);
         $this->replacer->expects($this->never())->method('replace');
         $response = $this->replace(['dry_run' => true, 'name' => 'www', 'type' => 'A', 'records' => [['content' => '192.0.2.1']]]);
         $this->assertSame(403, $response->getStatusCode());

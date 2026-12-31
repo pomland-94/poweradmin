@@ -56,22 +56,33 @@ class DnsFormatter
     }
 
     /**
-     * PowerDNS refuses an SVCB or HTTPS target without its trailing dot through its API; SQL
-     * mode stores it as typed and older exports wrote it that way. Only the target field is touched.
+     * PowerDNS refuses an SVCB, HTTPS or LP target, or a MINFO mailbox, without its trailing dot
+     * through its API; SQL mode stores it as typed. Only those fields are touched.
      */
     public static function withServiceTargetDot(string $type, string $content): string
     {
+        [$pattern, $limit] = match ($type) {
+            'SVCB', 'HTTPS', 'LP' => ['/^(\s*\S+\s+)(\S+)/', 1],
+            'MINFO' => ['/(\s*)(\S+)/', 2],
+            default => [null, 0],
+        };
         // Generic RFC 3597 content (\# <length> <hex>) has no target field
-        if (($type !== 'SVCB' && $type !== 'HTTPS') || str_starts_with(ltrim($content), '\\#')) {
+        if ($pattern === null || str_starts_with(ltrim($content), '\\#')) {
             return $content;
         }
 
         return (string)preg_replace_callback(
-            '/^(\s*\S+\s+)(\S+)/',
-            static fn (array $m): string => $m[1] . ($m[2] === '.' || str_ends_with($m[2], '.') ? $m[2] : $m[2] . '.'),
+            $pattern,
+            static fn (array $m): string => $m[1] . (str_ends_with($m[2], '.') ? $m[2] : $m[2] . '.'),
             $content,
-            1
+            $limit
         );
+    }
+
+    /** The form the API backend writes content in and reads it back: SVCB, HTTPS, LP and MINFO names dotted, hostname dots off. */
+    public static function apiStoredForm(string $type, string $content): string
+    {
+        return self::stripTrailingDotFromContent($type, self::withServiceTargetDot($type, $content));
     }
 
     /**

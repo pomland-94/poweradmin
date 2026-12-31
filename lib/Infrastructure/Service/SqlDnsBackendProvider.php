@@ -885,6 +885,11 @@ final class SqlDnsBackendProvider implements DnsBackendProviderInterface
         return $stmt->fetchAll(PDO::FETCH_ASSOC);
     }
 
+    public function readRecordsByZoneId(int $domainId): array
+    {
+        return $this->getRecordsByZoneId($domainId);
+    }
+
     public function getHeldZoneRecords(int $domainId, string $zoneName): array
     {
         return [];
@@ -1028,6 +1033,10 @@ final class SqlDnsBackendProvider implements DnsBackendProviderInterface
             ];
         }
         return $zones;
+    }
+
+    public function forgetZoneList(): void
+    {
     }
 
     public function getZonesByIds(array $domainIds): array

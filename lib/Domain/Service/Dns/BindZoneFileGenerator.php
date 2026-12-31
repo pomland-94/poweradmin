@@ -217,15 +217,19 @@ class BindZoneFileGenerator
                 return $content;
 
             case 'NAPTR':
-                $parts = preg_split('/\s+/', $content);
-                if (count($parts) >= 6) {
-                    $parts[5] = $this->ensureTrailingDot($parts[5]);
-                    return implode(' ', $parts);
+                $content = $this->foldLineBreaks($content);
+                // The quoted fields may hold spaces, so only the last field, the replacement, is touched
+                if (preg_match('/^((?:\S+\s+){4}.*\s)([^\s"]+)\s*$/s', $content, $match)) {
+                    return $match[1] . $this->ensureTrailingDot($match[2]);
                 }
                 return $content;
 
             case 'ALIAS':
                 return $this->ensureTrailingDot($content);
+
+            case 'MR':
+                // Generic RFC 3597 content (\# <length> <hex>) holds no name
+                return str_starts_with($content, '\\#') ? $content : $this->ensureTrailingDot($content);
 
             case 'AFSDB':
             case 'KX':
@@ -238,14 +242,19 @@ class BindZoneFileGenerator
 
             case 'SVCB':
             case 'HTTPS':
-                $parts = preg_split('/\s+/', $content);
-                if (count($parts) >= 2) {
-                    $parts[1] = $this->ensureTrailingDot($parts[1]);
-                    return implode(' ', $parts);
+                $content = $this->foldLineBreaks($content);
+                // Quoted parameter values may hold spaces, so everything after the target stays as stored
+                if (preg_match('/^(\S+\s+)(\S+)(.*)$/s', $content, $match)) {
+                    return $match[1] . $this->ensureTrailingDot($match[2]) . $match[3];
                 }
                 return $content;
 
+            case 'LP':
+                $parts = preg_split('/\s+/', $content);
+                return count($parts) === 2 ? $parts[0] . ' ' . $this->ensureTrailingDot($parts[1]) : $content;
+
             case 'RP':
+            case 'MINFO':
                 $parts = preg_split('/\s+/', $content);
                 if (count($parts) === 2) {
                     return $this->ensureTrailingDot($parts[0]) . ' ' . $this->ensureTrailingDot($parts[1]);
@@ -255,6 +264,14 @@ class BindZoneFileGenerator
             default:
                 return $content;
         }
+    }
+
+    /**
+     * A row written outside Poweradmin may hold a line break, which would split the record in the file.
+     */
+    private function foldLineBreaks(string $content): string
+    {
+        return str_replace(["\r\n", "\r", "\n"], ' ', $content);
     }
 
     private function ensureTrailingDot(string $name): string

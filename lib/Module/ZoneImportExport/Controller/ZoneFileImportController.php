@@ -22,6 +22,7 @@
 
 namespace Poweradmin\Module\ZoneImportExport\Controller;
 
+use LengthException;
 use Poweradmin\Application\Controller\BaseController;
 use Poweradmin\Domain\Model\Permission;
 use Poweradmin\Domain\Model\RecordType;
@@ -132,7 +133,12 @@ class ZoneFileImportController extends BaseController
 
         $autoTtlValue = $this->getConfig()->get('modules', 'zone_import_export.auto_ttl_value', 300);
         $parser = new BindZoneFileParser($autoTtlValue);
-        $parsed = $parser->parse($content);
+        try {
+            $parsed = $parser->parse($content);
+        } catch (LengthException) {
+            $this->showError(_('This is an invalid zone name.'));
+            return;
+        }
 
         if ($parsed->getRecordCount() === 0) {
             $this->showError(_('No valid records found in the uploaded file.'));
@@ -576,7 +582,7 @@ class ZoneFileImportController extends BaseController
      */
     private function useStoredNameDots(\stdClass $record, int $zoneId, RecordRepositoryInterface $recordRepository): void
     {
-        if (!in_array(strtoupper((string)$record->type), ['SVCB', 'HTTPS', 'RP'], true)) {
+        if (!in_array(strtoupper((string)$record->type), ['SVCB', 'HTTPS', 'RP', 'LP', 'MINFO', 'MR'], true)) {
             return;
         }
         foreach ($recordRepository->getRRSetRecords($zoneId, (string)$record->name, (string)$record->type) as $stored) {

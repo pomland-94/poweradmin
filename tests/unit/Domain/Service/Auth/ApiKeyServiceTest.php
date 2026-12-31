@@ -694,10 +694,30 @@ class ApiKeyServiceTest extends PermissionServiceTestCase
 
         $bad = $this->service->createApiKey('invalid', recordScope: ['names' => "ok.example.org\nbad..org", 'acme' => false]);
         $this->assertSame(ApiKeyWriteResult::ERR_INVALID, $bad->code);
-        $scope = ['names' => "_ACME-challenge.example.org.\r\n_acme-challenge.example.org", 'acme' => true];
+        $badType = $this->service->createApiKey('invalid type', recordScope: ['names' => '', 'acme' => false, 'types' => 'A,NOT_A_TYPE']);
+        $this->assertSame(ApiKeyWriteResult::ERR_INVALID, $badType->code);
+        $scope = ['names' => "_ACME-challenge.example.org.\r\n_acme-challenge.example.org", 'acme' => true, 'types' => 'txt, TXT'];
         $saved = $this->service->createApiKey('acme', recordScope: $scope);
         $this->assertTrue($saved->success);
         $this->assertSame(['_acme-challenge.example.org'], $saved->key->getRecordNames());
         $this->assertTrue($saved->key->isAcmeOnly());
+        $this->assertSame(['TXT'], $saved->key->getRecordTypes());
+    }
+    #[Test]
+    public function testUpdatingOnlyRecordTypesPreservesOtherRecordRestrictions(): void
+    {
+        $this->configureApi(['enabled' => true]);
+        $this->grantPermissions([Permission::PERM_USER_IS_UEBERUSER]);
+        $key = new ApiKey('existing', '', 7, id: 5);
+        $key->setRecordScope(['_acme-challenge.example.org'], true, ['TXT']);
+        $this->apiKeyRepository->method('findById')->with(5)->willReturn($key);
+        $this->apiKeyRepository->method('getZoneIds')->with(5)->willReturn([]);
+        $this->apiKeyRepository->expects($this->once())->method('save')->willReturnArgument(0);
+
+        $saved = $this->service->updateApiKey(5, 'existing', recordScope: ['types' => 'TXT, A']);
+        $this->assertTrue($saved->success);
+        $this->assertSame(['_acme-challenge.example.org'], $saved->key->getRecordNames());
+        $this->assertTrue($saved->key->isAcmeOnly());
+        $this->assertSame(['TXT', 'A'], $saved->key->getRecordTypes());
     }
 }

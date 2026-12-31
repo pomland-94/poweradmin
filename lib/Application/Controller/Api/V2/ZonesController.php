@@ -94,6 +94,7 @@ class ZonesController extends PublicApiController
         path: '/v2/zones',
         operationId: 'v2ListZones',
         summary: 'List all zones',
+        description: 'Record-restricted keys receive only zone IDs and names. An explicit name allowlist narrows discovery to zones containing an allowed owner. ACME-only and type-only keys without names discover all otherwise visible zones.',
         security: [['bearerAuth' => []], ['apiKeyHeader' => []]],
         tags: ['zones']
     )]
@@ -204,6 +205,15 @@ class ZonesController extends PublicApiController
                     : array_values(array_intersect($visibleZoneIds, $scopeIds));
             }
 
+            if ($scope->hasRecordNameRestriction()) {
+                // Filter before paging so totals cannot reveal unrelated zones.
+                $zones = $this->zoneRepository->getAllZonesFiltered($visibleZoneIds, $filterUserId, $nameFilter, null, null, $nameContains, $sort->fields());
+                $zones = array_values(array_filter($zones, static fn(array $zone): bool => $scope->isZoneNameAllowed((string)($zone['name'] ?? ''))));
+                [$zones, $paging] = ListPaging::paginate($zones, $page, $perPage);
+                $formatted = array_map(static fn(array $zone): array => ['id' => $zone['id'], 'name' => $zone['name']], $zones);
+                return $this->returnApiResponse(['zones' => $formatted], true, 'Zones retrieved successfully', 200, ['meta' => ['timestamp' => date('Y-m-d H:i:s')]] + $paging);
+            }
+
             // Get total count for metadata (permission-filtered and name-filtered)
             $totalCount = $this->zoneRepository->getZoneCountFiltered($visibleZoneIds, $filterUserId, $nameFilter, $nameContains);
 
@@ -247,6 +257,7 @@ class ZonesController extends PublicApiController
         path: '/v2/zones/{id}',
         operationId: 'v2GetZone',
         summary: 'Get a specific zone',
+        description: 'Record-restricted keys receive only the zone ID and name; zones outside an explicit owner allowlist return 404.',
         security: [['bearerAuth' => []], ['apiKeyHeader' => []]],
         tags: ['zones']
     )]
@@ -304,7 +315,7 @@ class ZonesController extends PublicApiController
             // Get zone details
             $zone = $this->zoneRepository->getZoneById($zoneId);
 
-            if (!$zone) {
+            if (!$zone || !$this->getApiKeyScope()->isZoneNameAllowed((string)($zone['name'] ?? ''))) {
                 return $this->returnApiError('Zone not found', 404);
             }
 

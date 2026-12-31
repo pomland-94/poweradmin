@@ -1076,4 +1076,26 @@ class ZonesRecordsControllerUpdateDeleteTest extends V2ControllerTestCase
 
         return $this->callHandler($controller, $handler);
     }
+    public function testAnOutOfScopeStoredTypeCannotBeUpdatedOrDeleted(): void
+    {
+        $this->scope = new ApiKeyScope(null, null, false, null, false, ['A']);
+        $this->records->method('getRecordById')->willReturn($this->existingRecord(['type' => 'TXT']));
+        $this->recordManager->expects($this->never())->method('editRecord');
+        $this->recordManager->expects($this->never())->method('deleteRecord');
+
+        $updated = $this->update(['type' => 'A', 'content' => '192.0.2.1']);
+        $deleted = $this->delete();
+        $this->assertSame(404, $updated->getStatusCode());
+        $this->assertSame(404, $deleted->getStatusCode());
+        $this->assertSame('Record not found in this zone', $this->messageOf($updated));
+        $this->assertSame($this->messageOf($updated), $this->messageOf($deleted));
+    }
+
+    public function testAnAllowedRecordCannotBeChangedToAnOutOfScopeType(): void
+    {
+        $this->scope = new ApiKeyScope(null, null, false, null, false, ['A']);
+        $this->records->method('getRecordById')->willReturn($this->existingRecord());
+        $this->recordManager->expects($this->never())->method('editRecord');
+        $this->assertSame(403, $this->update(['type' => 'TXT', 'content' => 'test'])->getStatusCode());
+    }
 }

@@ -416,4 +416,31 @@ class ZonesControllerReadTest extends V2ControllerTestCase
 
         return $this->callHandler($controller, $handler);
     }
+
+    public function testRecordNameScopeFiltersBeforePaginationAndHidesZoneDetails(): void
+    {
+        $this->scope = new ApiKeyScope(null, null, false, ['www.example.com']);
+        $this->permissions->method('getUserVisibleZoneIds')->willReturn(null);
+        $this->zones->expects($this->never())->method('getZoneCountFiltered');
+        $this->zones->expects($this->once())->method('getAllZonesFiltered')
+            ->with(null, null, null, null, null)
+            ->willReturn([
+                ['id' => 1, 'name' => 'unrelated.example.net'],
+                ['id' => 2, 'name' => 'example.com', 'type' => 'MASTER'],
+                ['id' => 3, 'name' => 'ample.com'],
+            ]);
+
+        $body = $this->decode($this->listZones(['per_page' => 1]));
+        $this->assertSame([['id' => 2, 'name' => 'example.com']], $body['data']['zones']);
+        $this->assertSame(1, $body['pagination']['total']);
+    }
+
+    public function testAnUnrelatedZoneIsNotDiscoverableById(): void
+    {
+        $this->scope = new ApiKeyScope(null, null, false, ['www.example.net']);
+        $this->zones->method('getZoneById')->willReturn(['id' => self::ZONE_ID, 'name' => 'example.com']);
+        $response = $this->getZone();
+        $this->assertSame(404, $response->getStatusCode());
+        $this->assertSame('Zone not found', $this->messageOf($response));
+    }
 }

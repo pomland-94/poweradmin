@@ -320,4 +320,5 @@ END $$;
 
 -- Optional record restrictions for API keys (#1379)
 ALTER TABLE api_keys ADD COLUMN record_names TEXT NULL;
+ALTER TABLE api_keys ADD COLUMN record_types TEXT NULL;
 ALTER TABLE api_keys ADD COLUMN acme_only SMALLINT NOT NULL DEFAULT 0;

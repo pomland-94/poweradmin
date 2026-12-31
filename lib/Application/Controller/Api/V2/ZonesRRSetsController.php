@@ -264,7 +264,7 @@ class ZonesRRSetsController extends PublicApiController
 
             // Verify zone exists
             $zone = $this->zoneRepository->getZoneById($zoneId);
-            if (!$zone) {
+            if (!$zone || !$this->getApiKeyScope()->isZoneNameAllowed((string)($zone['name'] ?? ''))) {
                 return $this->returnApiError('Zone not found', 404);
             }
 
@@ -408,7 +408,7 @@ class ZonesRRSetsController extends PublicApiController
 
             // Verify zone exists
             $zone = $this->zoneRepository->getZoneById($zoneId);
-            if (!$zone) {
+            if (!$zone || !$this->getApiKeyScope()->isZoneNameAllowed((string)($zone['name'] ?? ''))) {
                 return $this->returnApiError('Zone not found', 404);
             }
 
@@ -423,7 +423,7 @@ class ZonesRRSetsController extends PublicApiController
             // Convert name to FQDN
             $fqdn = $this->normalizeV2RecordName($name, $zoneName);
             if (!$this->getApiKeyScope()->isRecordAllowed($fqdn, $type, $zoneName)) {
-                return $this->recordScopeDenied();
+                return $this->returnApiError('RRSet not found', 404);
             }
 
             // Get all records matching this name and type
@@ -558,7 +558,7 @@ class ZonesRRSetsController extends PublicApiController
 
             // Verify zone exists
             $zone = $this->zoneRepository->getZoneById($zoneId);
-            if (!$zone) {
+            if (!$zone || !$this->getApiKeyScope()->isZoneNameAllowed((string)($zone['name'] ?? ''))) {
                 return $this->returnApiError('Zone not found', 404);
             }
 
@@ -775,7 +775,7 @@ class ZonesRRSetsController extends PublicApiController
 
             // Verify zone exists
             $zone = $this->zoneRepository->getZoneById($zoneId);
-            if (!$zone) {
+            if (!$zone || !$this->getApiKeyScope()->isZoneNameAllowed((string)($zone['name'] ?? ''))) {
                 return $this->returnApiError('Zone not found', 404);
             }
 

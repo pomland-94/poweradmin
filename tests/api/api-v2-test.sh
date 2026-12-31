@@ -3896,7 +3896,7 @@ test_api_key_scopes() {
     local cu_secret="scopetest-cu-key-dddddddddddd"
 
     # Clean any leftovers from a previous run, then seed fresh keys.
-    db_exec "DELETE FROM api_keys WHERE name IN ('scopetest-ro','scopetest-ops','scopetest-zone','scopetest-cu','scopetest-acme');" >/dev/null 2>&1 || true
+    db_exec "DELETE FROM api_keys WHERE name IN ('scopetest-ro','scopetest-ops','scopetest-zone','scopetest-cu','scopetest-acme','scopetest-records');" >/dev/null 2>&1 || true
 
     db_exec "INSERT INTO api_keys (name, secret_key, created_by, is_readonly) VALUES ('scopetest-ro', '$(hash_api_key "$ro_secret")', ${owner_id}, TRUE);" >/dev/null 2>&1
     db_exec "INSERT INTO api_keys (name, secret_key, created_by, allowed_operations) VALUES ('scopetest-ops', '$(hash_api_key "$ops_secret")', ${owner_id}, 'view,create');" >/dev/null 2>&1
@@ -3925,6 +3925,33 @@ test_api_key_scopes() {
     api_request_v2_with_key "$acme_secret" "GET" "/zones/$zone_a/rrsets/_acme-challenge.www/TXT" "" 404 "Rejected batch left no records"
     api_request_v2_with_key "$acme_secret" "DELETE" "/zones/$zone_a" "" 403 "Record key cannot delete the zone"
     api_request_v2_with_key "$acme_secret" "DELETE" "/zones/$zone_a/rrsets/_acme-challenge/TXT" "" 204 "ACME key may remove a challenge"
+
+    local records_secret="scopetest-records-key-ffffffffffff"
+    db_exec "INSERT INTO api_keys (name, secret_key, created_by, record_names, record_types) VALUES ('scopetest-records', '$(hash_api_key "$records_secret")', $owner_id, 'www.scope-allowed.example.com', 'A');" >/dev/null 2>&1
+    if api_request_v2_with_key "$records_secret" "GET" "/zones?per_page=1" "" 200 "Scoped key discovers only matching zones"; then
+        local scoped_total
+        scoped_total=$(echo "$LAST_RESPONSE_BODY" | jq -r '.pagination.total')
+        if [[ "$scoped_total" == "1" ]]; then
+            increment_test; print_pass "Pagination excludes unrelated zones"
+        else
+            increment_test; print_fail "Expected exactly one matching zone, got $scoped_total"
+        fi
+    fi
+    api_request_v2_with_key "$records_secret" "GET" "/zones/$zone_b" "" 404 "Unrelated zone is not exposed"
+    api_request_v2_with_key "$records_secret" "POST" "/zones/$zone_a/records" '{"name":"www","type":"A","content":"192.0.2.42","ttl":60}' 201 "Scoped key may add an A record"
+    api_request_v2_with_key "$records_secret" "POST" "/zones/$zone_a/records" '{"name":"www","type":"TXT","content":"forbidden","ttl":60}' 403 "Scoped key may not add a TXT record"
+    api_request_v2_with_key "$records_secret" "POST" "/zones/$zone_a/records/bulk" '{"operations":[{"action":"create","name":"www","type":"TXT","content":"forbidden","ttl":60}]}' 403 "Scoped key may not bulk-create a TXT record"
+    if api_request_v2 "POST" "/zones/$zone_a/records" '{"name":"www","type":"TXT","content":"hidden","ttl":60}' 201 "Admin creates a TXT record outside scope"; then
+        local hidden_id
+        hidden_id=$(echo "$LAST_RESPONSE_BODY" | jq -r '.data.record.id // .data.record_id // empty')
+        if [[ -n "$hidden_id" ]]; then
+            api_request_v2_with_key "$records_secret" "GET" "/zones/$zone_a/records/$hidden_id" "" 404 "Out-of-scope record IDs are not exposed"
+            api_request_v2_with_key "$records_secret" "PUT" "/zones/$zone_a/records/$hidden_id" '{"type":"A","content":"192.0.2.43"}' 404 "Out-of-scope record IDs cannot be updated"
+            api_request_v2_with_key "$records_secret" "DELETE" "/zones/$zone_a/records/$hidden_id" "" 404 "Out-of-scope record IDs cannot be deleted"
+        fi
+    fi
+    api_request_v2_with_key "$records_secret" "GET" "/zones/$zone_a/rrsets/www/TXT" "" 404 "Out-of-scope RRsets are not exposed"
+    api_request_v2_with_key "$acme_secret" "GET" "/zones/$zone_b" "" 200 "ACME-only keys without a name allowlist can discover zones"
 
     # Read-only key: view allowed, every write rejected with 403.
     api_request_v2_with_key "$ro_secret" "GET" "/zones/${zone_a}" "" 200 "Read-only key may GET a zone"
@@ -4006,8 +4033,8 @@ test_api_key_scopes() {
 
     # Cleanup seeded keys (api_key_zones rows cascade / are removed with the key)
     # and the two test zones.
-    db_exec "DELETE FROM api_key_zones WHERE api_key_id IN (SELECT id FROM api_keys WHERE name IN ('scopetest-ro','scopetest-ops','scopetest-zone','scopetest-cu','scopetest-acme'));" >/dev/null 2>&1 || true
-    db_exec "DELETE FROM api_keys WHERE name IN ('scopetest-ro','scopetest-ops','scopetest-zone','scopetest-cu','scopetest-acme');" >/dev/null 2>&1 || true
+    db_exec "DELETE FROM api_key_zones WHERE api_key_id IN (SELECT id FROM api_keys WHERE name IN ('scopetest-ro','scopetest-ops','scopetest-zone','scopetest-cu','scopetest-acme','scopetest-records'));" >/dev/null 2>&1 || true
+    db_exec "DELETE FROM api_keys WHERE name IN ('scopetest-ro','scopetest-ops','scopetest-zone','scopetest-cu','scopetest-acme','scopetest-records');" >/dev/null 2>&1 || true
     [[ -n "$zone_a" ]] && api_request_v2 "DELETE" "/zones/${zone_a}" "" 204 "Cleanup in-scope zone" || true
     [[ -n "$zone_b" ]] && api_request_v2 "DELETE" "/zones/${zone_b}" "" 204 "Cleanup out-of-scope zone" || true
 }

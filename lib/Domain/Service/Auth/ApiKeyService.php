@@ -27,6 +27,8 @@ use Exception;
 use Poweradmin\Domain\Model\ApiKey;
 use Poweradmin\Domain\Model\Permission;
 use Poweradmin\Domain\Model\ApiKeyScope;
+use Poweradmin\Domain\Model\RecordType;
+use Poweradmin\Domain\Service\Dns\RecordTypeService;
 use Poweradmin\Domain\Port\ActorInterface;
 use Poweradmin\Domain\Port\TransactionInterface;
 use Poweradmin\Domain\Repository\UserAdminInterface;
@@ -154,7 +156,7 @@ class ApiKeyService
      * @param bool $isReadonly Whether the key is restricted to read-only requests
      * @param string[]|null $allowedOperations Operations the key may perform; null/empty means all
      * @param int[] $zoneIds Zones the key is restricted to; empty means no restriction
-     * @param array{names: string, acme: bool}|null $recordScope
+     * @param array{names?: string, acme?: bool, types?: string}|null $recordScope
      */
     public function createApiKey(string $name, ?DateTime $expiresAt = null, bool $isReadonly = false, ?array $allowedOperations = null, array $zoneIds = [], ?array $recordScope = null): ApiKeyWriteResult
     {
@@ -192,7 +194,7 @@ class ApiKeyService
                 $expiresAt
             );
             if ($recordScope !== null && !$this->applyRecordScope($apiKey, $recordScope)) {
-                return ApiKeyWriteResult::refused(ApiKeyWriteResult::ERR_INVALID, _('Invalid record name list.'), Refusal::INVALID_INPUT);
+                return ApiKeyWriteResult::refused(ApiKeyWriteResult::ERR_INVALID, _('Invalid record name or type list.'), Refusal::INVALID_INPUT);
             }
             $apiKey->setIsReadonly($isReadonly);
             $apiKey->setAllowedOperations($this->sanitizeOperations($allowedOperations));
@@ -243,7 +245,7 @@ class ApiKeyService
      * @param bool $isReadonly Whether the key is restricted to read-only requests
      * @param string[]|null $allowedOperations Operations the key may perform; null/empty means all
      * @param int[]|null $zoneIds Zones the key is restricted to; null leaves them unchanged, [] clears
-     * @param array{names: string, acme: bool}|null $recordScope
+     * @param array{names?: string, acme?: bool, types?: string}|null $recordScope
      */
     public function updateApiKey(int $id, string $name, ?DateTime $expiresAt = null, bool $disabled = false, bool $isReadonly = false, ?array $allowedOperations = null, ?array $zoneIds = null, ?array $recordScope = null): ApiKeyWriteResult
     {
@@ -274,7 +276,7 @@ class ApiKeyService
         $apiKey->setExpiresAt($expiresAt);
         $apiKey->setDisabled($disabled);
         if ($recordScope !== null && !$this->applyRecordScope($apiKey, $recordScope)) {
-            return ApiKeyWriteResult::refused(ApiKeyWriteResult::ERR_INVALID, _('Invalid record name list.'), Refusal::INVALID_INPUT);
+            return ApiKeyWriteResult::refused(ApiKeyWriteResult::ERR_INVALID, _('Invalid record name or type list.'), Refusal::INVALID_INPUT);
         }
         $apiKey->setIsReadonly($isReadonly);
         $apiKey->setAllowedOperations($this->sanitizeOperations($allowedOperations));
@@ -481,7 +483,8 @@ class ApiKeyService
                 $apiKey->getAllowedOperations(),
                 $apiKey->isReadonly(),
                 $apiKey->getRecordNames(),
-                $apiKey->isAcmeOnly()
+                $apiKey->isAcmeOnly(),
+                $apiKey->getRecordTypes()
             );
         } catch (Exception $e) {
             $this->logger->error('Failed to resolve API key scope: {error}', ['error' => $e->getMessage()]);
@@ -609,25 +612,51 @@ class ApiKeyService
         return ApiKeyWriteResult::refused(ApiKeyWriteResult::ERR_WRITE, _('Zone restrictions cannot be saved until the zone ID upgrade has run. Check the error log.'), Refusal::BACKEND_FAILURE);
     }
 
-    /** @param array{names: string, acme: bool} $scope */
+    /** @param array{names?: string, acme?: bool, types?: string} $scope */
     private function applyRecordScope(ApiKey $key, array $scope): bool
     {
-        if (strlen($scope['names']) > 16000) {
-            return false;
-        }
-        $names = [];
-        foreach (explode("\n", $scope['names']) as $line) {
-            $line = trim($line, " \t\r");
-            if ($line === '') {
-                continue;
-            }
-            $owner = ApiKeyScope::canonicalOwner($line);
-            if ($owner === null) {
+        $names = $key->getRecordNames();
+        if (isset($scope['names'])) {
+            if (strlen($scope['names']) > 16000) {
                 return false;
             }
-            $names[] = $owner;
+            $names = [];
+            foreach (explode("\n", $scope['names']) as $line) {
+                $line = trim($line, " \t\r");
+                if ($line === '') {
+                    continue;
+                }
+                $owner = ApiKeyScope::canonicalOwner($line);
+                if ($owner === null) {
+                    return false;
+                }
+                $names[] = $owner;
+            }
+            $names = $names === [] ? null : array_values(array_unique($names));
         }
-        $key->setRecordScope($names === [] ? null : array_values(array_unique($names)), $scope['acme']);
+        $types = $key->getRecordTypes();
+        if (isset($scope['types'])) {
+            if (strlen($scope['types']) > 4096) {
+                return false;
+            }
+            $types = [];
+            $knownTypes = array_merge(
+                RecordType::DOMAIN_ZONE_COMMON_RECORDS,
+                RecordType::REVERSE_ZONE_COMMON_RECORDS,
+                RecordType::DNSSEC_TYPES,
+                RecordType::LESS_COMMON_RECORDS,
+                (new RecordTypeService($this->config))->getAllTypes()
+            );
+            foreach (preg_split('/[\s,]+/', trim($scope['types']), -1, PREG_SPLIT_NO_EMPTY) ?: [] as $rawType) {
+                $type = ApiKeyScope::canonicalRecordType($rawType);
+                if ($type === null || !in_array($type, $knownTypes, true)) {
+                    return false;
+                }
+                $types[] = $type;
+            }
+            $types = $types === [] ? null : array_values(array_unique($types));
+        }
+        $key->setRecordScope($names, $scope['acme'] ?? $key->isAcmeOnly(), $types);
         return true;
     }
 }

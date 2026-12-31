@@ -1434,6 +1434,15 @@ class DatabaseStructureHelper
                         'table' => 'api_keys',
                         'flags' => 'not_null'
                     ),
+                    'record_types' => array(
+                        'notnull' => 0,
+                        'length' => 4096,
+                        'fixed' => 0,
+                        'type' => 'text',
+                        'name' => 'record_types',
+                        'table' => 'api_keys',
+                        'flags' => ''
+                    ),
                     'record_names' => array(
                         'notnull' => 0,
                         'length' => 16000,
